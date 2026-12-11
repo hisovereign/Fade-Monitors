@@ -1,0 +1,2035 @@
+#!/usr/bin/env python3
+# ============================================
+# Fade-Monitors GTK GUI
+# ============================================
+# Based on Ultraspan GTK GUI (com.github.hisovereign.ultraspan)
+# Version 1.0.0
+#
+# Requires: the `fade-monitors` bash script, GTK4, libadwaita 1.x
+# Optional: ffmpeg / ffprobe for video skin backgrounds + thumbnails
+# ============================================
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+gi.require_version('Pango', '1.0')
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+GTK = {
+    'Gtk': Gtk, 'Gio': Gio, 'GLib': GLib, 'Adw': Adw,
+    'Gdk': Gdk, 'GdkPixbuf': GdkPixbuf,
+}
+
+APP_ID = 'com.github.hisovereign.fademonitors'
+
+# --- Paths -----------------------------------------------------------
+GUI_CONFIG_DIR   = os.path.expanduser('~/.config/fade-monitors')
+GUI_CONFIG_FILE  = os.path.join(GUI_CONFIG_DIR, 'gui.conf')
+FADE_CONFIG_FILE = os.path.join(GUI_CONFIG_DIR, 'config')
+
+FADE_SCRIPT = (
+    os.environ.get('FADE_MONITORS_SCRIPT')
+    or shutil.which('fade-monitors')
+    or os.path.expanduser('~/.local/bin/fade-monitors')
+)
+
+STATUS_JSON_FILE    = os.path.expanduser('~/.fade_mouse.status.json')
+STATUS_REQUEST_FILE = os.path.expanduser('~/.fade_mouse.status-request')
+STATUS_TEXT_FILE    = os.path.expanduser('~/.fade_mouse.status')
+LOCK_FILE           = os.path.expanduser('~/.fade_mouse.lock')
+RELOAD_FLAG         = os.path.expanduser('~/.fade_mouse.reload')
+MOUSE_TOGGLE_FILE   = os.path.expanduser('~/.fade_mouse_enabled')
+IDLE_TOGGLE_FILE    = os.path.expanduser('~/.idle_dim_enabled')
+STOP_FILE           = os.path.expanduser('~/.fade_mouse_stopped')
+
+AUTOSTART_FILE   = os.path.expanduser('~/.config/autostart/fade-monitors.desktop')
+AUTOSTART_HELPER = os.path.expanduser('~/.local/bin/fade-monitors-autostart')
+
+THUMBNAIL_CACHE = os.path.expanduser('~/.cache/fade-monitors/thumbnails')
+THUMB_W, THUMB_H = 128, 72
+
+# --- Defaults (must match the bash script's set_defaults) -----------
+FADE_DEFAULTS = {
+    'DAY_ACTIVE_BRIGHTNESS':    '0.7',
+    'DAY_DIM_BRIGHTNESS':       '0.3',
+    'NIGHT_ACTIVE_BRIGHTNESS':  '0.4',
+    'NIGHT_DIM_BRIGHTNESS':     '0.1',
+    'IDLE_BRIGHTNESS':          '0.1',
+    'NIGHT_START':              '1700',
+    'DAY_START':                '0730',
+    'ENABLE_GAMMA':             'false',
+    'DAY_GAMMA':                '1.0:1.0:1.0',
+    'NIGHT_GAMMA':              '1.0:0.85:0.1',
+    'IDLE_TIMEOUT':             '90',
+    'ENABLE_IDLE':              'true',
+    'SMOOTH_DIM_MOUSE_STEPS':   '10',
+    'SMOOTH_DIM_MOUSE_INTERVAL':'0.01',
+    'INSTANT_MOUSE_DIM':        'true',
+    'SMOOTH_DIM_IDLE_STEPS':    '10',
+    'SMOOTH_DIM_IDLE_INTERVAL': '0.01',
+    'INSTANT_IDLE_DIM':         'false',
+    'SMOOTH_DIM_TIME_STEPS':    '20',
+    'SMOOTH_DIM_TIME_INTERVAL': '0.05',
+    'INSTANT_TIME_DIM':         'false',
+    'MOUSE_INTERVAL':           '1.0',
+    'IDLE_CHECK_INTERVAL':      '1',
+    'GEOM_INTERVAL':            '2',
+    'TIME_CHECK_INTERVAL':      '30',
+    'SAFETY_REFRESH_INTERVAL':  '1',
+}
+
+GUI_DEFAULTS = {
+    'gui_background':      '',
+    'gui_font_color':      '',
+    'gui_button_color':    '',
+    'gui_group_opacity':   '0',
+    'gui_skin_enabled':    'false',
+    'gui_overlay_mode':    'auto',
+    'gui_bg_volume':       '0',
+    'gui_bg_color':        '',
+}
+
+
+# ----------------------------------------------------------------------
+# Fade-monitors config (read-only; writes go through the bash script)
+# ----------------------------------------------------------------------
+class FadeConfig:
+    def __init__(self) -> None:
+        self.values: dict[str, str] = dict(FADE_DEFAULTS)
+        self.reload()
+
+    def reload(self) -> None:
+        self.values = dict(FADE_DEFAULTS)
+        if not os.path.exists(FADE_CONFIG_FILE):
+            return
+        try:
+            with open(FADE_CONFIG_FILE, 'r') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith('#') or '=' not in line:
+                        continue
+                    k, v = line.split('=', 1)
+                    k, v = k.strip(), v.strip()
+                    if k in FADE_DEFAULTS:
+                        self.values[k] = v
+        except OSError:
+            pass
+
+    def get(self, key: str) -> str:
+        return self.values.get(key, FADE_DEFAULTS.get(key, ''))
+
+    def get_int(self, key: str) -> int:
+        try:
+            return int(float(self.get(key)))
+        except (ValueError, TypeError):
+            return 0
+
+    def get_float(self, key: str) -> float:
+        try:
+            return float(self.get(key))
+        except (ValueError, TypeError):
+            return 0.0
+
+    def get_bool(self, key: str) -> bool:
+        return self.get(key).lower() in ('true', 'yes', '1', 'on')
+
+
+# ----------------------------------------------------------------------
+# GUI skin config (read/write; managed by the GUI only)
+# ----------------------------------------------------------------------
+class GuiSkinConfig:
+    def __init__(self) -> None:
+        self.values: dict[str, str] = dict(GUI_DEFAULTS)
+        self.load()
+
+    def load(self) -> None:
+        if not os.path.exists(GUI_CONFIG_FILE):
+            return
+        try:
+            with open(GUI_CONFIG_FILE, 'r') as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith('#') or '=' not in line:
+                        continue
+                    k, v = line.split('=', 1)
+                    k, v = k.strip(), v.strip()
+                    if k in GUI_DEFAULTS:
+                        self.values[k] = v
+        except OSError:
+            pass
+
+    def save(self) -> None:
+        os.makedirs(GUI_CONFIG_DIR, exist_ok=True)
+        tmp = GUI_CONFIG_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            for k, v in self.values.items():
+                f.write(f"{k}={v}\n")
+        os.replace(tmp, GUI_CONFIG_FILE)
+
+    def get(self, key: str) -> str:
+        return self.values.get(key, GUI_DEFAULTS.get(key, ''))
+
+    def set(self, key: str, val: object) -> None:
+        if key not in GUI_DEFAULTS:
+            raise KeyError(f"Unknown skin key: {key}")
+        self.values[key] = str(val)
+        self.save()
+
+    def get_int(self, key: str) -> int:
+        try:
+            return int(float(self.get(key)))
+        except (ValueError, TypeError):
+            return 0
+
+    def get_bool(self, key: str) -> bool:
+        return self.get(key).lower() in ('true', 'yes', '1', 'on')
+
+
+# ----------------------------------------------------------------------
+# Media helpers (kept from Ultraspan — used by skin engine)
+# ----------------------------------------------------------------------
+_AUDIO_PROBE_CACHE: dict[str, bool] = {}
+
+
+def media_has_audio(path: str) -> bool:
+    if not path or not path.lower().endswith(('.mp4', '.webm', '.mkv', '.mov', '.avi')):
+        return False
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = 0
+    key = f"{path}:{mtime}"
+    cached = _AUDIO_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        result = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'a:0',
+             '-show_entries', 'stream=codec_type',
+             '-of', 'default=noprint_wrappers=1:nokey=1', path],
+            capture_output=True, text=True, timeout=5, check=False
+        )
+        has = 'audio' in result.stdout.lower()
+    except (OSError, subprocess.TimeoutExpired):
+        has = False
+    _AUDIO_PROBE_CACHE[key] = has
+    return has
+
+
+# ----------------------------------------------------------------------
+# Small row-builder helpers
+# ----------------------------------------------------------------------
+def _fmt_float(v: float, digits: int = 3) -> str:
+    s = f"{v:.{digits}f}".rstrip('0').rstrip('.')
+    return s if s else '0'
+
+
+def create_brightness_row(title, subtitle, initial, on_changed):
+    gtk = GTK
+    row = gtk['Adw'].ActionRow.new()
+    row.set_title(title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 6)
+    scale = gtk['Gtk'].Scale.new_with_range(
+        gtk['Gtk'].Orientation.HORIZONTAL, 0.0, 1.0, 0.01)
+    scale.set_value(float(initial))
+    scale.set_size_request(180, -1)
+    scale.set_draw_value(False)
+    label = gtk['Gtk'].Label.new(f"{float(initial):.2f}")
+    label.set_width_chars(5)
+    label.set_xalign(1.0)
+    label.add_css_class('dim-label')
+
+    def _on_change(s, *a):
+        label.set_text(f"{s.get_value():.2f}")
+        on_changed(s)
+
+    scale.connect('value-changed', _on_change)
+    box.append(scale)
+    box.append(label)
+    row.add_suffix(box)
+    row.set_activatable_widget(scale)
+    return row, scale, label
+
+
+def create_time_row(title, subtitle, initial_hhmm, on_changed):
+    gtk = GTK
+    row = gtk['Adw'].ActionRow.new()
+    row.set_title(title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 4)
+    hh = gtk['Gtk'].SpinButton.new_with_range(0, 23, 1)
+    mm = gtk['Gtk'].SpinButton.new_with_range(0, 59, 1)
+    hh.set_width_chars(3)
+    mm.set_width_chars(3)
+    try:
+        v = int(initial_hhmm)
+        hh.set_value(v // 100)
+        mm.set_value(v % 100)
+    except (ValueError, TypeError):
+        pass
+
+    def _emit(*a):
+        on_changed(f"{int(hh.get_value()):02d}{int(mm.get_value()):02d}")
+
+    hh.connect('value-changed', _emit)
+    mm.connect('value-changed', _emit)
+    box.append(hh)
+    box.append(gtk['Gtk'].Label.new(":"))
+    box.append(mm)
+    row.add_suffix(box)
+    return row, hh, mm
+
+
+def create_gamma_row(title, subtitle, initial_gamma, on_changed):
+    gtk = GTK
+    row = gtk['Adw'].ActionRow.new()
+    row.set_title(title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 2)
+    r = gtk['Gtk'].SpinButton.new_with_range(0.0, 3.0, 0.01)
+    g = gtk['Gtk'].SpinButton.new_with_range(0.0, 3.0, 0.01)
+    b = gtk['Gtk'].SpinButton.new_with_range(0.0, 3.0, 0.01)
+    for spin in (r, g, b):
+        spin.set_digits(2)
+        spin.set_width_chars(5)
+    try:
+        parts = initial_gamma.split(':')
+        if len(parts) == 3:
+            r.set_value(float(parts[0]))
+            g.set_value(float(parts[1]))
+            b.set_value(float(parts[2]))
+    except (ValueError, TypeError):
+        pass
+
+    def _emit(*a):
+        on_changed(f"{r.get_value():.2f}:{g.get_value():.2f}:{b.get_value():.2f}")
+
+    r.connect('value-changed', _emit)
+    g.connect('value-changed', _emit)
+    b.connect('value-changed', _emit)
+    box.append(r)
+    box.append(gtk['Gtk'].Label.new(":"))
+    box.append(g)
+    box.append(gtk['Gtk'].Label.new(":"))
+    box.append(b)
+    row.add_suffix(box)
+    return row, r, g, b
+
+
+def create_spin_row(title, subtitle, min_val, max_val, step,
+                    initial, on_changed, digits: int = 0):
+    gtk = GTK
+    row = gtk['Adw'].ActionRow.new()
+    row.set_title(title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    spin = gtk['Gtk'].SpinButton.new_with_range(min_val, max_val, step)
+    if digits > 0:
+        spin.set_digits(digits)
+    spin.set_value(initial)
+    spin.connect('value-changed', on_changed)
+    row.add_suffix(spin)
+    row.set_activatable_widget(spin)
+    return row, spin
+
+
+# ======================================================================
+# Main window
+# ======================================================================
+class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
+    def __init__(self, app) -> None:
+        super().__init__(application=app.app, title="Fade-Monitors Settings")
+        self.app = app
+        self.config = FadeConfig()
+        self.skin = GuiSkinConfig()
+        self.set_default_size(480, 760)
+        self.set_size_request(400, 540)
+
+        self._updating_widgets = False
+        self._pending_sets: dict[str, int] = {}
+        self._unmax_size = (480, 760)
+
+        # Skin engine state
+        self._bg_media = None
+        self._gif_anim = None
+        self._gif_iter = None
+        self._gif_tick_id = None
+        self._current_bg_path = None
+
+        # Cat state
+        self._cat_pos = 0
+        self._cat_timeout = None
+
+        self._setup_styles()
+        self._load_user_css()
+
+        self._build_window()
+        self._build_pages()
+        self._monitor_config()
+        self._monitor_toggles()
+
+        self._view_stack.connect('notify::visible-child', self._on_visible_page_changed)
+        try:
+            self.connect('notify::maximized', self._on_maximized_changed)
+        except (TypeError, AttributeError):
+            pass
+
+        # Initial sync + skin
+        self._sync_widgets_from_config()
+        self._refresh_toggles()
+        self._apply_gui_background()
+        self.connect('close-request', self._on_close_request)
+
+        # Periodic refresh of toggle + status state (cheap file checks)
+        GLib.timeout_add(2000, self._periodic_refresh)
+
+    # ------------------------------------------------------------------
+    # Skin engine (verbatim from Ultraspan; only names changed)
+    # ------------------------------------------------------------------
+    def _load_user_css(self) -> None:
+        user_css = os.path.expanduser('~/.config/fade-monitors/gtk.css')
+        if not os.path.isfile(user_css):
+            return
+        provider = GTK['Gtk'].CssProvider.new()
+        try:
+            provider.load_from_path(user_css)
+        except Exception as e:
+            print(f"[user-css] failed to load {user_css}: {e}", file=sys.stderr)
+            return
+        GTK['Gtk'].StyleContext.add_provider_for_display(
+            GTK['Gdk'].Display.get_default(),
+            provider,
+            GTK['Gtk'].STYLE_PROVIDER_PRIORITY_USER + 1,
+        )
+
+    def _probe_audio_async(self, path: str) -> None:
+        def worker():
+            has = media_has_audio(path)
+            GTK['GLib'].idle_add(self._on_audio_probe_done, path, has)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_audio_probe_done(self, path: str, has_audio: bool) -> bool:
+        if getattr(self, '_current_bg_path', None) != path:
+            return False
+        if hasattr(self, '_gui_bg_volume_row'):
+            self._gui_bg_volume_row.set_sensitive(has_audio)
+        return False
+
+    def _on_close_request(self, window) -> bool:
+        if self._gif_tick_id is not None:
+            try:
+                GTK['GLib'].source_remove(self._gif_tick_id)
+            except Exception:
+                pass
+            self._gif_tick_id = None
+        if self._bg_media is not None:
+            try:
+                self._bg_media.set_playing(False)
+            except Exception:
+                pass
+            self._bg_media = None
+        return False
+
+    def _setup_styles(self) -> None:
+        gtk = GTK
+        css_provider = gtk['Gtk'].CssProvider.new()
+        css_provider.load_from_data(b"""
+        .dim-label { opacity: 0.6; }
+        preferencespage > box { padding-top: 0px; padding-bottom: 8px; }
+        preferencespage > box > preferencesgroup {
+            margin-top: 0px;
+            margin-bottom: 4px;
+        }
+        .cat-walker { font-size: 20px; }
+        """)
+        gtk['Gtk'].StyleContext.add_provider_for_display(
+            gtk['Gdk'].Display.get_default(),
+            css_provider,
+            gtk['Gtk'].STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self._background_provider = gtk['Gtk'].CssProvider.new()
+        gtk['Gtk'].StyleContext.add_provider_for_display(
+            gtk['Gdk'].Display.get_default(),
+            self._background_provider,
+            gtk['Gtk'].STYLE_PROVIDER_PRIORITY_USER
+        )
+
+    def _build_window(self) -> None:
+        gtk = GTK
+
+        self._bg_picture = gtk['Gtk'].Picture.new()
+        self._bg_picture.set_content_fit(gtk['Gtk'].ContentFit.COVER)
+        self._bg_picture.set_can_shrink(True)
+        self._bg_picture.set_hexpand(True)
+        self._bg_picture.set_vexpand(True)
+
+        self._view_stack = gtk['Adw'].ViewStack.new()
+        self._view_stack.set_vexpand(True)
+        self._view_stack.set_hexpand(True)
+
+        title_widget = gtk['Adw'].WindowTitle.new("Fade-Monitors Settings", "")
+        header = gtk['Adw'].HeaderBar.new()
+        header.set_title_widget(title_widget)
+
+        switcher = gtk['Adw'].ViewSwitcher.new()
+        switcher.set_stack(self._view_stack)
+        switcher.set_policy(gtk['Adw'].ViewSwitcherPolicy.NARROW)
+
+        toolbar = gtk['Adw'].ToolbarView.new()
+        toolbar.add_top_bar(header)
+
+        if hasattr(toolbar, 'add_bottom_bar'):
+            bottom_bar = gtk['Adw'].HeaderBar.new()
+            bottom_bar.set_show_start_title_buttons(False)
+            bottom_bar.set_show_end_title_buttons(False)
+            bottom_bar.set_title_widget(switcher)
+            toolbar.add_bottom_bar(bottom_bar)
+            toolbar.set_content(self._view_stack)
+        else:
+            bottom_box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.VERTICAL, 0)
+            sep = gtk['Gtk'].Separator.new(gtk['Gtk'].Orientation.HORIZONTAL)
+            bottom_box.append(sep)
+            switcher_row = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 0)
+            switcher_row.set_halign(gtk['Gtk'].Align.CENTER)
+            switcher_row.set_margin_top(6)
+            switcher_row.set_margin_bottom(6)
+            switcher_row.append(switcher)
+            bottom_box.append(switcher_row)
+            wrapper = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.VERTICAL, 0)
+            wrapper.append(self._view_stack)
+            wrapper.append(bottom_box)
+            toolbar.set_content(wrapper)
+
+        overlay = gtk['Gtk'].Overlay.new()
+        overlay.set_child(self._bg_picture)
+        overlay.add_overlay(toolbar)
+        self.set_content(overlay)
+
+    def _add_page(self, page) -> None:
+        title = page.get_title() or "Page"
+        name = title.lower().replace(' ', '-')
+        page_obj = self._view_stack.add_titled(page, name, title)
+        icon = page.get_icon_name()
+        if icon and hasattr(page_obj, 'set_icon_name'):
+            page_obj.set_icon_name(icon)
+
+    def _on_maximized_changed(self, window, pspec) -> None:
+        try:
+            if not self.is_maximized():
+                w, h = self.get_default_size()
+                if w > 0 and h > 0:
+                    self.set_default_size(w, h)
+        except (AttributeError, TypeError):
+            pass
+
+    def _flash_button(self, btn, text: str) -> None:
+        original = btn.get_label()
+        btn.set_label(text)
+        GTK['GLib'].timeout_add(1500, lambda: btn.set_label(original) or False)
+
+    # Cat animation (kept from Ultraspan)
+    def _make_cat_widget(self, gtk):
+        container = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 0)
+        container.set_size_request(160, -1)
+        container.set_valign(gtk['Gtk'].Align.CENTER)
+        container.set_opacity(0)
+        self.cat_label = gtk['Gtk'].Label.new("🐈")
+        self.cat_label.set_halign(gtk['Gtk'].Align.START)
+        self.cat_label.set_valign(gtk['Gtk'].Align.CENTER)
+        self.cat_label.add_css_class("cat-walker")
+        container.append(self.cat_label)
+        self.cat_container = container
+        return container
+
+    def _start_cat(self):
+        self.cat_container.set_opacity(1)
+        self._cat_pos = 136
+        self.cat_label.set_margin_start(136)
+        if self._cat_timeout is None:
+            self._cat_timeout = GTK['GLib'].timeout_add(40, self._tick_cat)
+
+    def _tick_cat(self):
+        if self._cat_timeout is None:
+            return False
+        self._cat_pos -= 2
+        if self._cat_pos < 0:
+            self._cat_pos = 136
+        self.cat_label.set_margin_start(self._cat_pos)
+        return True
+
+    def _stop_cat(self):
+        if self._cat_timeout is not None:
+            GTK['GLib'].source_remove(self._cat_timeout)
+            self._cat_timeout = None
+        self.cat_container.set_opacity(0)
+
+    def _create_color_button(self, current_hex: str, callback) -> object:
+        gtk = GTK
+        rgba = gtk['Gdk'].RGBA()
+        rgba.parse(current_hex if current_hex else '#000000')
+        dialog = gtk['Gtk'].ColorDialog.new()
+        dialog.set_title("Choose color")
+        btn = gtk['Gtk'].ColorDialogButton.new(dialog)
+        btn.props.rgba = rgba
+        btn.set_size_request(24, 24)
+        btn.set_halign(gtk['Gtk'].Align.CENTER)
+        btn.set_valign(gtk['Gtk'].Align.CENTER)
+        btn.connect('notify::rgba', callback)
+        return btn
+
+    def _get_index(self, model, val: str) -> int:
+        for i in range(model.get_n_items()):
+            if model.get_string(i) == val:
+                return i
+        return 0
+
+    def _set_solid_color_paintable(self, color_str: str) -> None:
+        try:
+            rgba = GTK['Gdk'].RGBA()
+            if not rgba.parse(color_str):
+                print(f"[bg] color parse failed: {color_str!r}", file=sys.stderr)
+                return
+            pixbuf = GTK['GdkPixbuf'].Pixbuf.new(
+                GTK['GdkPixbuf'].Colorspace.RGB, False, 8, 32, 32)
+            r = int(rgba.red * 255)
+            g = int(rgba.green * 255)
+            b = int(rgba.blue * 255)
+            a = int(rgba.alpha * 255)
+            pixbuf.fill((r << 24) | (g << 16) | (b << 8) | a)
+            self._bg_picture.set_paintable(
+                GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
+            self._current_bg_path = f'__color__:{color_str}'
+        except Exception as e:
+            print(f"[bg] color paint failed: {e}", file=sys.stderr)
+
+    def _set_background_media(self, path: str) -> None:
+        if (path
+                and path == getattr(self, '_current_bg_path', None)
+                and self._bg_picture.get_paintable() is not None):
+            return
+        if self._gif_tick_id is not None:
+            try:
+                GTK['GLib'].source_remove(self._gif_tick_id)
+            except Exception:
+                pass
+            self._gif_tick_id = None
+        self._gif_anim = None
+        self._gif_iter = None
+
+        if self._bg_media is not None:
+            try:
+                self._bg_media.set_playing(False)
+            except Exception:
+                pass
+            self._bg_media = None
+
+        self._current_bg_path = path
+
+        if not path or not os.path.isfile(path):
+            self._bg_picture.set_paintable(None)
+            return
+
+        lower = path.lower()
+
+        if lower.endswith('.gif'):
+            if hasattr(self, '_gui_bg_volume_row'):
+                self._gui_bg_volume_row.set_sensitive(False)
+            try:
+                anim = GTK['GdkPixbuf'].PixbufAnimation.new_from_file(path)
+            except GTK['GLib'].Error as e:
+                print(f"[bg] gif load failed: {e}", file=sys.stderr)
+                self._bg_picture.set_paintable(None)
+                return
+            if anim.is_static_image():
+                pixbuf = anim.get_static_image()
+                if pixbuf is not None:
+                    self._bg_picture.set_paintable(
+                        GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
+                return
+            self._gif_anim = anim
+            self._gif_iter = anim.get_iter(None)
+            self._gif_tick()
+            return
+
+        if lower.endswith(('.mp4', '.webm', '.mkv', '.mov', '.avi')):
+            if hasattr(self, '_gui_bg_volume_row'):
+                self._gui_bg_volume_row.set_sensitive(False)
+            try:
+                media = GTK['Gtk'].MediaFile.new_for_filename(path)
+                media.set_loop(True)
+                media.set_volume(self.skin.get_int('gui_bg_volume') / 100.0)
+                media.set_playing(True)
+                self._bg_picture.set_paintable(media)
+                self._bg_media = media
+                self._probe_audio_async(path)
+                return
+            except Exception as e:
+                print(f"[bg] media failed: {e}", file=sys.stderr)
+            try:
+                os.makedirs(THUMBNAIL_CACHE, exist_ok=True)
+            except OSError:
+                pass
+            frame_path = os.path.join(THUMBNAIL_CACHE, "bg_video_frame.png")
+            try:
+                subprocess.run(
+                    ['ffmpeg', '-y', '-loglevel', 'error', '-ss', '0',
+                     '-i', path, '-vframes', '1', frame_path],
+                    capture_output=True, timeout=10, check=False
+                )
+                if os.path.exists(frame_path):
+                    self._bg_picture.set_filename(frame_path)
+                    return
+            except Exception as e:
+                print(f"[bg] ffmpeg fallback failed: {e}", file=sys.stderr)
+            self._bg_picture.set_paintable(None)
+            return
+
+        if hasattr(self, '_gui_bg_volume_row'):
+            self._gui_bg_volume_row.set_sensitive(False)
+        try:
+            self._bg_picture.set_filename(path)
+        except Exception as e:
+            print(f"[bg] load failed: {e}", file=sys.stderr)
+            self._bg_picture.set_paintable(None)
+
+    def _gif_tick(self) -> bool:
+        if self._gif_iter is None:
+            return False
+        pixbuf = self._gif_iter.get_pixbuf()
+        if pixbuf is not None:
+            pw, ph = pixbuf.get_width(), pixbuf.get_height()
+            if pw > 1024 or ph > 1024:
+                ratio = min(1024 / pw, 1024 / ph)
+                new_w = max(1, int(pw * ratio))
+                new_h = max(1, int(ph * ratio))
+                pixbuf = pixbuf.scale_simple(
+                    new_w, new_h, GTK['GdkPixbuf'].InterpType.BILINEAR)
+            try:
+                self._bg_picture.set_paintable(
+                    GTK['Gdk'].Texture.new_for_pixbuf(pixbuf))
+            except Exception as e:
+                print(f"[bg] gif tick failed: {e}", file=sys.stderr)
+                return False
+        delay = self._gif_iter.get_delay_time()
+        delay = max(delay, 50)
+        try:
+            self._gif_iter.advance(None)
+        except Exception:
+            pass
+        self._gif_tick_id = GTK['GLib'].timeout_add(delay, self._gif_tick)
+        return False
+
+    def _apply_gui_background(self, force_off: bool = False) -> None:
+        if not hasattr(self, '_background_provider'):
+            return
+
+        enabled = not force_off and self.skin.get_bool('gui_skin_enabled')
+        if not enabled:
+            if self._gif_tick_id is not None:
+                try:
+                    GTK['GLib'].source_remove(self._gif_tick_id)
+                except Exception:
+                    pass
+                self._gif_tick_id = None
+            self._gif_anim = None
+            self._gif_iter = None
+            if self._bg_media is not None:
+                try:
+                    self._bg_media.set_playing(False)
+                except Exception:
+                    pass
+                self._bg_media = None
+            if hasattr(self, '_bg_picture'):
+                self._bg_picture.set_paintable(None)
+            self._current_bg_path = None
+            self._background_provider.load_from_data(b'')
+            self.remove_css_class('fade-monitors-window')
+            if hasattr(self, '_gui_bg_volume_row'):
+                self._gui_bg_volume_row.set_sensitive(False)
+            return
+
+        bg_image = self.skin.get('gui_background')
+        bg_color = (self.skin.get('gui_bg_color') or '').strip()
+        font_color = self.skin.get('gui_font_color')
+        button_color = self.skin.get('gui_button_color')
+
+        try:
+            group_opacity = float(self.skin.get('gui_group_opacity') or '0')
+        except (TypeError, ValueError):
+            group_opacity = 0.0
+        group_opacity = max(0.0, min(1.0, group_opacity))
+
+        style_manager = GTK['Adw'].StyleManager.get_default()
+        is_dark = style_manager.get_dark()
+        overlay_mode = (self.skin.get('gui_overlay_mode') or 'auto').lower()
+        if overlay_mode == 'dark':
+            is_dark = True
+        elif overlay_mode == 'light':
+            is_dark = False
+        overlay_rgb = '0, 0, 0' if is_dark else '255, 255, 255'
+
+        has_image = bool(bg_image and os.path.isfile(bg_image))
+        if hasattr(self, '_bg_picture'):
+            self._set_background_media(bg_image if has_image else '')
+            if bg_color and not has_image:
+                self._set_solid_color_paintable(bg_color)
+
+        parts = []
+
+        if button_color:
+            parts.append(f'''
+                @define-color accent_bg_color {button_color};
+                @define-color accent_color {button_color};
+                @define-color accent_fg_color white;
+            ''')
+
+        if has_image or bg_color:
+            parts.append('''
+                window.fade-monitors-window .background,
+                window.fade-monitors-window stack,
+                window.fade-monitors-window preferencespage,
+                window.fade-monitors-window preferencespage scrolledwindow,
+                window.fade-monitors-window preferencespage viewport,
+                window.fade-monitors-window preferencespage box {
+                    background: transparent;
+                }
+            ''')
+
+        if font_color:
+            parts.append(f'''
+                window.fade-monitors-window label,
+                window.fade-monitors-window .title,
+                window.fade-monitors-window .subtitle,
+                window.fade-monitors-window .heading,
+                window.fade-monitors-window .body,
+                window.fade-monitors-window .caption,
+                window.fade-monitors-window button label,
+                window.fade-monitors-window row label,
+                window.fade-monitors-window viewswitcher button label,
+                window.fade-monitors-window popover label,
+                window.fade-monitors-window popover modelbutton,
+                window.fade-monitors-window popover menuitem,
+                window.fade-monitors-window dropdown label,
+                window.fade-monitors-window combobox label,
+                window.fade-monitors-window headerbar label {{
+                    color: {font_color};
+                }}
+            ''')
+
+        if button_color:
+            parts.append(f'''
+                window.fade-monitors-window button {{
+                    background-color: {button_color};
+                }}
+                window.fade-monitors-window switch:checked,
+                window.fade-monitors-window switch:checked trough {{
+                    background-color: {button_color};
+                }}
+                window.fade-monitors-window headerbar windowcontrols button.close,
+                window.fade-monitors-window headerbar windowcontrols button.close:hover,
+                window.fade-monitors-window headerbar windowcontrols button.close:active {{
+                    background-color: {button_color};
+                    background-image: none;
+                    background-size: 0;
+                    box-shadow: none;
+                    border: none;
+                    outline: none;
+                    transition: none;
+                }}
+                window.fade-monitors-window scale trough highlight {{
+                    background-color: {button_color};
+                }}
+                window.fade-monitors-window scale slider {{
+                    background-color: {button_color};
+                }}
+            ''')
+
+        if group_opacity > 0:
+            parts.append(f'''
+                window.fade-monitors-window preferencesgroup {{
+                    background-color: rgba({overlay_rgb}, {group_opacity});
+                }}
+                window.fade-monitors-window preferencesgroup box,
+                window.fade-monitors-window preferencesgroup list,
+                window.fade-monitors-window preferencesgroup listbox,
+                window.fade-monitors-window preferencesgroup .boxed-list,
+                window.fade-monitors-window preferencesgroup .card,
+                window.fade-monitors-window preferencesgroup row {{
+                    background-color: transparent;
+                }}
+            ''')
+
+        if parts:
+            self.add_css_class('fade-monitors-window')
+        else:
+            self.remove_css_class('fade-monitors-window')
+
+        self._background_provider.load_from_data(
+            ''.join(parts).encode() if parts else b''
+        )
+
+    # ------------------------------------------------------------------
+    # CLI plumbing
+    # ------------------------------------------------------------------
+    def _run_fade(self, args: list[str]):
+        if not args:
+            return "", "", 1
+        if not os.path.isfile(FADE_SCRIPT) or not os.access(FADE_SCRIPT, os.X_OK):
+            return "", f"fade-monitors not found at {FADE_SCRIPT}", 127
+        try:
+            result = subprocess.run(
+                [FADE_SCRIPT] + args,
+                capture_output=True, text=True, timeout=30, check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            return result.stdout.strip(), result.stderr.strip(), result.returncode
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+            return "", str(e), 1
+
+    def _run_fade_async(self, args: list[str]) -> None:
+        threading.Thread(target=lambda: self._run_fade(args), daemon=True).start()
+
+    def _set_fade(self, key: str, value) -> None:
+        val_str = str(value)
+        def worker():
+            _, stderr, rc = self._run_fade(['set', key, val_str])
+            if rc != 0:
+                print(f"[fade] set {key}={val_str} failed: {stderr}", file=sys.stderr)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _schedule_fade_set(self, key: str, getter, delay: int = 300) -> None:
+        if key in self._pending_sets:
+            try:
+                GTK['GLib'].source_remove(self._pending_sets[key])
+            except Exception:
+                pass
+        def do_set():
+            self._pending_sets.pop(key, None)
+            val = getter()
+            if val is None:
+                return False
+            self._set_fade(key, val)
+            return False
+        self._pending_sets[key] = GTK['GLib'].timeout_add(delay, do_set)
+
+    def _is_daemon_running(self) -> bool:
+        if not os.path.exists(LOCK_FILE):
+            return False
+        try:
+            with open(LOCK_FILE, 'r') as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                    return False  # we acquired it -> daemon not running
+                except BlockingIOError:
+                    return True   # someone else holds it
+        except OSError:
+            return False
+
+    def _read_status_json(self):
+        if not os.path.exists(STATUS_JSON_FILE):
+            return None
+        try:
+            with open(STATUS_JSON_FILE) as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    # ------------------------------------------------------------------
+    # Page builders
+    # ------------------------------------------------------------------
+    def _build_pages(self) -> None:
+        self._build_brightness_page()
+        self._build_timing_page()
+        self._build_gamma_page()
+        self._build_advanced_page()
+        self._build_status_page()
+        self._build_skin_page()
+
+    # --- Brightness --------------------------------------------------
+    def _build_brightness_page(self) -> None:
+        gtk = GTK
+        page = gtk['Adw'].PreferencesPage.new()
+        page.set_title("Brightness")
+        page.set_icon_name("display-brightness-symbolic")
+        self._add_page(page)
+
+        group = gtk['Adw'].PreferencesGroup.new()
+        group.set_title("  Day")
+        group.set_description("  Active monitor vs. dimmed (non-active) monitors")
+        page.add(group)
+
+        row, self.day_active_scale, self.day_active_label = create_brightness_row(
+            "Active brightness",
+            "Brightness of the monitor under the mouse (0.0–1.0)",
+            self.config.get_float('DAY_ACTIVE_BRIGHTNESS'),
+            lambda s: self._on_brightness_changed('DAY_ACTIVE_BRIGHTNESS', s),
+        )
+        group.add(row)
+
+        row, self.day_dim_scale, self.day_dim_label = create_brightness_row(
+            "Dim brightness",
+            "Brightness of the other monitors (0.0–1.0)",
+            self.config.get_float('DAY_DIM_BRIGHTNESS'),
+            lambda s: self._on_brightness_changed('DAY_DIM_BRIGHTNESS', s),
+        )
+        group.add(row)
+
+        group_n = gtk['Adw'].PreferencesGroup.new()
+        group_n.set_title("  Night")
+        group_n.set_description("  Active monitor vs. dimmed (non-active) monitors")
+        page.add(group_n)
+
+        row, self.night_active_scale, self.night_active_label = create_brightness_row(
+            "Active brightness",
+            "Brightness of the monitor under the mouse (0.0–1.0)",
+            self.config.get_float('NIGHT_ACTIVE_BRIGHTNESS'),
+            lambda s: self._on_brightness_changed('NIGHT_ACTIVE_BRIGHTNESS', s),
+        )
+        group_n.add(row)
+
+        row, self.night_dim_scale, self.night_dim_label = create_brightness_row(
+            "Dim brightness",
+            "Brightness of the other monitors (0.0–1.0)",
+            self.config.get_float('NIGHT_DIM_BRIGHTNESS'),
+            lambda s: self._on_brightness_changed('NIGHT_DIM_BRIGHTNESS', s),
+        )
+        group_n.add(row)
+
+        group_i = gtk['Adw'].PreferencesGroup.new()
+        group_i.set_title("  Idle")
+        page.add(group_i)
+
+        row, self.idle_brightness_scale, self.idle_brightness_label = create_brightness_row(
+            "Idle brightness",
+            "Brightness when idle for longer than the timeout (0.0–1.0)",
+            self.config.get_float('IDLE_BRIGHTNESS'),
+            lambda s: self._on_brightness_changed('IDLE_BRIGHTNESS', s),
+        )
+        group_i.add(row)
+
+    # --- Timing ------------------------------------------------------
+    def _build_timing_page(self) -> None:
+        gtk = GTK
+        page = gtk['Adw'].PreferencesPage.new()
+        page.set_title("Timing")
+        page.set_icon_name("preferences-system-time-symbolic")
+        self._add_page(page)
+
+        group = gtk['Adw'].PreferencesGroup.new()
+        group.set_title("  Day / Night Window")
+        group.set_description("  24-hour HH:MM. Night starts at Night start and ends at Day start.")
+        page.add(group)
+
+        row, self.night_start_hh, self.night_start_mm = create_time_row(
+            "Night start", "When night-time brightness takes effect",
+            self.config.get('NIGHT_START'),
+            lambda v: self._on_time_changed('NIGHT_START', v),
+        )
+        group.add(row)
+
+        row, self.day_start_hh, self.day_start_mm = create_time_row(
+            "Day start", "When day-time brightness takes effect",
+            self.config.get('DAY_START'),
+            lambda v: self._on_time_changed('DAY_START', v),
+        )
+        group.add(row)
+
+        group_i = gtk['Adw'].PreferencesGroup.new()
+        group_i.set_title("  Idle")
+        page.add(group_i)
+
+        self.idle_enable_switch = gtk['Adw'].SwitchRow.new()
+        self.idle_enable_switch.set_title("Enable idle dimming")
+        self.idle_enable_switch.set_subtitle(
+            "Dim all monitors when the system is idle")
+        self.idle_enable_switch.set_active(self.config.get_bool('ENABLE_IDLE'))
+        self.idle_enable_switch.connect('notify::active', self._on_idle_enable_toggled)
+        group_i.add(self.idle_enable_switch)
+
+        self.idle_timeout_row, self.idle_timeout_spin = create_spin_row(
+            "Idle timeout",
+            "Seconds of inactivity before dimming (0 = use 1s)",
+            0, 3600, 1,
+            self.config.get_int('IDLE_TIMEOUT'),
+            lambda s: self._on_spin_int_changed('IDLE_TIMEOUT', s),
+        )
+        group_i.add(self.idle_timeout_row)
+
+    # --- Gamma -------------------------------------------------------
+    def _build_gamma_page(self) -> None:
+        gtk = GTK
+        page = gtk['Adw'].PreferencesPage.new()
+        page.set_title("Gamma")
+        page.set_icon_name("video-display-symbolic")
+        self._add_page(page)
+
+        group = gtk['Adw'].PreferencesGroup.new()
+        group.set_title("  Gamma Control")
+        group.set_description(
+            "  Per-channel gamma multipliers. Requires xrandr --gamma support.")
+        page.add(group)
+
+        self.gamma_enable_switch = gtk['Adw'].SwitchRow.new()
+        self.gamma_enable_switch.set_title("Enable gamma adjustments")
+        self.gamma_enable_switch.set_subtitle(
+            "Apply day/night gamma when changing time state")
+        self.gamma_enable_switch.set_active(self.config.get_bool('ENABLE_GAMMA'))
+        self.gamma_enable_switch.connect('notify::active', self._on_gamma_enable_toggled)
+        group.add(self.gamma_enable_switch)
+
+        self.day_gamma_row, self.day_gamma_r, self.day_gamma_g, self.day_gamma_b = create_gamma_row(
+            "Day gamma", "R : G : B",
+            self.config.get('DAY_GAMMA'),
+            lambda v: self._on_gamma_changed('DAY_GAMMA', v),
+        )
+        group.add(self.day_gamma_row)
+
+        self.night_gamma_row, self.night_gamma_r, self.night_gamma_g, self.night_gamma_b = create_gamma_row(
+            "Night gamma", "R : G : B",
+            self.config.get('NIGHT_GAMMA'),
+            lambda v: self._on_gamma_changed('NIGHT_GAMMA', v),
+        )
+        group.add(self.night_gamma_row)
+
+    # --- Advanced ----------------------------------------------------
+    def _build_advanced_page(self) -> None:
+        gtk = GTK
+        page = gtk['Adw'].PreferencesPage.new()
+        page.set_title("Advanced")
+        page.set_icon_name("preferences-other-symbolic")
+        self._add_page(page)
+
+        # Transitions
+        trans = gtk['Adw'].PreferencesGroup.new()
+        trans.set_title("  Transition Animation")
+        trans.set_description(
+            "  How brightness changes are animated. When 'instant' is on, "
+            "steps and interval are ignored.")
+        page.add(trans)
+
+        row, self.mouse_steps_spin = create_spin_row(
+            "Mouse transition steps", "Number of interpolation steps",
+            0, 1000, 1, self.config.get_int('SMOOTH_DIM_MOUSE_STEPS'),
+            lambda s: self._on_spin_int_changed('SMOOTH_DIM_MOUSE_STEPS', s),
+        )
+        trans.add(row)
+        self.mouse_steps_row = row
+
+        row, self.mouse_interval_spin = create_spin_row(
+            "Mouse transition interval", "Seconds between steps",
+            0.0, 10.0, 0.01, self.config.get_float('SMOOTH_DIM_MOUSE_INTERVAL'),
+            lambda s: self._on_spin_float_changed('SMOOTH_DIM_MOUSE_INTERVAL', s),
+            digits=3,
+        )
+        trans.add(row)
+        self.mouse_interval_row = row
+
+        self.instant_mouse_switch = gtk['Adw'].SwitchRow.new()
+        self.instant_mouse_switch.set_title("Instant mouse transition")
+        self.instant_mouse_switch.set_subtitle("Skip the animation")
+        self.instant_mouse_switch.set_active(self.config.get_bool('INSTANT_MOUSE_DIM'))
+        self.instant_mouse_switch.connect('notify::active', self._on_instant_toggled)
+        trans.add(self.instant_mouse_switch)
+
+        row, self.idle_steps_spin = create_spin_row(
+            "Idle transition steps", "Number of interpolation steps",
+            0, 1000, 1, self.config.get_int('SMOOTH_DIM_IDLE_STEPS'),
+            lambda s: self._on_spin_int_changed('SMOOTH_DIM_IDLE_STEPS', s),
+        )
+        trans.add(row)
+        self.idle_steps_row = row
+
+        row, self.idle_interval_spin = create_spin_row(
+            "Idle transition interval", "Seconds between steps",
+            0.0, 10.0, 0.01, self.config.get_float('SMOOTH_DIM_IDLE_INTERVAL'),
+            lambda s: self._on_spin_float_changed('SMOOTH_DIM_IDLE_INTERVAL', s),
+            digits=3,
+        )
+        trans.add(row)
+        self.idle_interval_row = row
+
+        self.instant_idle_switch = gtk['Adw'].SwitchRow.new()
+        self.instant_idle_switch.set_title("Instant idle transition")
+        self.instant_idle_switch.set_subtitle("Skip the animation")
+        self.instant_idle_switch.set_active(self.config.get_bool('INSTANT_IDLE_DIM'))
+        self.instant_idle_switch.connect('notify::active', self._on_instant_toggled)
+        trans.add(self.instant_idle_switch)
+
+        row, self.time_steps_spin = create_spin_row(
+            "Day/night transition steps", "Number of interpolation steps",
+            0, 1000, 1, self.config.get_int('SMOOTH_DIM_TIME_STEPS'),
+            lambda s: self._on_spin_int_changed('SMOOTH_DIM_TIME_STEPS', s),
+        )
+        trans.add(row)
+        self.time_steps_row = row
+
+        row, self.time_interval_spin = create_spin_row(
+            "Day/night transition interval", "Seconds between steps",
+            0.0, 10.0, 0.01, self.config.get_float('SMOOTH_DIM_TIME_INTERVAL'),
+            lambda s: self._on_spin_float_changed('SMOOTH_DIM_TIME_INTERVAL', s),
+            digits=3,
+        )
+        trans.add(row)
+        self.time_interval_row = row
+
+        self.instant_time_switch = gtk['Adw'].SwitchRow.new()
+        self.instant_time_switch.set_title("Instant day/night transition")
+        self.instant_time_switch.set_subtitle("Skip the animation")
+        self.instant_time_switch.set_active(self.config.get_bool('INSTANT_TIME_DIM'))
+        self.instant_time_switch.connect('notify::active', self._on_instant_toggled)
+        trans.add(self.instant_time_switch)
+
+        # Polling
+        poll = gtk['Adw'].PreferencesGroup.new()
+        poll.set_title("  Polling Intervals")
+        poll.set_description(
+            "  How often the daemon checks for changes. Lower = more responsive, "
+            "higher = less CPU.")
+        page.add(poll)
+
+        row, self.mouse_poll_spin = create_spin_row(
+            "Mouse interval", "Seconds between brightness updates",
+            0.05, 10.0, 0.05, self.config.get_float('MOUSE_INTERVAL'),
+            lambda s: self._on_spin_float_changed('MOUSE_INTERVAL', s),
+            digits=2,
+        )
+        poll.add(row)
+
+        row, self.idle_check_spin = create_spin_row(
+            "Idle check interval", "Seconds between idle checks",
+            1, 60, 1, self.config.get_int('IDLE_CHECK_INTERVAL'),
+            lambda s: self._on_spin_int_changed('IDLE_CHECK_INTERVAL', s),
+        )
+        poll.add(row)
+
+        row, self.geom_check_spin = create_spin_row(
+            "Geometry check interval", "Seconds between monitor layout checks",
+            1, 60, 1, self.config.get_int('GEOM_INTERVAL'),
+            lambda s: self._on_spin_int_changed('GEOM_INTERVAL', s),
+        )
+        poll.add(row)
+
+        row, self.time_check_spin = create_spin_row(
+            "Time check interval", "Seconds between day/night checks",
+            1, 600, 1, self.config.get_int('TIME_CHECK_INTERVAL'),
+            lambda s: self._on_spin_int_changed('TIME_CHECK_INTERVAL', s),
+        )
+        poll.add(row)
+
+        row, self.safety_refresh_spin = create_spin_row(
+            "Safety refresh interval", "Re-apply brightness every N seconds (0 = off)",
+            0, 3600, 1, self.config.get_int('SAFETY_REFRESH_INTERVAL'),
+            lambda s: self._on_spin_int_changed('SAFETY_REFRESH_INTERVAL', s),
+        )
+        poll.add(row)
+
+    # --- Status ------------------------------------------------------
+    def _build_status_page(self) -> None:
+        gtk = GTK
+        page = gtk['Adw'].PreferencesPage.new()
+        page.set_title("Status")
+        page.set_icon_name("dialog-information-symbolic")
+        self._add_page(page)
+        self.status_page = page
+
+        # Runtime status
+        group = gtk['Adw'].PreferencesGroup.new()
+        group.set_title("  Daemon Status")
+        page.add(group)
+
+        self.status_label = gtk['Gtk'].Label.new("Loading…")
+        self.status_label.set_halign(gtk['Gtk'].Align.FILL)
+        self.status_label.set_valign(gtk['Gtk'].Align.START)
+        self.status_label.set_margin_start(12)
+        self.status_label.set_margin_end(12)
+        self.status_label.set_margin_top(8)
+        self.status_label.set_margin_bottom(8)
+        self.status_label.set_wrap(True)
+        self.status_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.status_label.set_xalign(0.0)
+        self.status_label.add_css_class('dim-label')
+        group.add(self.status_label)
+
+        refresh_row = gtk['Adw'].ActionRow.new()
+        refresh_row.set_title("Refresh status")
+        refresh_row.set_subtitle(
+            "Ask the daemon for a fresh status snapshot")
+        self.status_refresh_btn = gtk['Gtk'].Button.new_with_label("Refresh")
+        self.status_refresh_btn.set_valign(gtk['Gtk'].Align.CENTER)
+        self.status_refresh_btn.connect('clicked', self._on_status_refresh_clicked)
+        refresh_row.add_suffix(self.status_refresh_btn)
+        refresh_row.set_activatable_widget(self.status_refresh_btn)
+        group.add(refresh_row)
+
+        # Daemon Control (Start / Stop)
+        control_row = gtk['Adw'].ActionRow.new()
+        control_row.set_title("Daemon Control")
+        control_row.set_subtitle("Start or stop the background service")
+
+        btn_box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 6)
+        btn_box.set_valign(gtk['Gtk'].Align.CENTER)
+
+        self.start_daemon_btn = gtk['Gtk'].Button.new_with_label("Start")
+        self.start_daemon_btn.add_css_class("suggested-action")
+        self.start_daemon_btn.connect('clicked', self._on_start_daemon_clicked)
+        btn_box.append(self.start_daemon_btn)
+
+        self.stop_daemon_btn = gtk['Gtk'].Button.new_with_label("Stop")
+        self.stop_daemon_btn.add_css_class("destructive-action")
+        self.stop_daemon_btn.connect('clicked', self._on_stop_daemon_clicked)
+        btn_box.append(self.stop_daemon_btn)
+
+        control_row.add_suffix(btn_box)
+        control_row.set_activatable_widget(self.start_daemon_btn)
+        group.add(control_row)
+        # Toggles
+        toggle_group = gtk['Adw'].PreferencesGroup.new()
+        toggle_group.set_title("  Quick Toggles")
+        toggle_group.set_description(
+            "  These use `fade-monitors toggle-mouse` / `toggle-idle`")
+        page.add(toggle_group)
+
+        self.mouse_toggle = gtk['Adw'].SwitchRow.new()
+        self.mouse_toggle.set_title("Mouse dimming")
+        self.mouse_toggle.set_subtitle(
+            "Dim non-active monitors based on mouse position")
+        self.mouse_toggle.connect('notify::active', self._on_mouse_toggle)
+        toggle_group.add(self.mouse_toggle)
+
+        self.idle_toggle = gtk['Adw'].SwitchRow.new()
+        self.idle_toggle.set_title("Idle dimming")
+        self.idle_toggle.set_subtitle(
+            "Dim all monitors when the system is idle")
+        self.idle_toggle.connect('notify::active', self._on_idle_toggle)
+        toggle_group.add(self.idle_toggle)
+
+        # Autostart + reload
+        action_group = gtk['Adw'].PreferencesGroup.new()
+        action_group.set_title("  Actions")
+        page.add(action_group)
+
+        self.autostart_switch = gtk['Adw'].SwitchRow.new()
+        self.autostart_switch.set_title("Start on login")
+        self.autostart_switch.set_subtitle(
+            "Run fade-monitors in the background when you log in")
+        self.autostart_switch.set_active(self._is_autostart_enabled())
+        self.autostart_switch.connect('notify::active', self._on_autostart_toggled)
+        action_group.add(self.autostart_switch)
+
+        reload_row = gtk['Adw'].ActionRow.new()
+        reload_row.set_title("Reload daemon configuration")
+        reload_row.set_subtitle(
+            "Signal the daemon to re-read its config file now")
+        reload_btn = gtk['Gtk'].Button.new_with_label("Reload")
+        reload_btn.set_valign(gtk['Gtk'].Align.CENTER)
+        reload_btn.connect('clicked', self._on_reload_clicked)
+        reload_row.add_suffix(reload_btn)
+        reload_row.set_activatable_widget(reload_btn)
+        action_group.add(reload_row)
+
+        # Apply-to-daemon hint
+        hint = gtk['Adw'].PreferencesGroup.new()
+        hint.set_title("  Note")
+        page.add(hint)
+        note = gtk['Gtk'].Label.new(
+            "Changes made here are saved to "
+            f"{FADE_CONFIG_FILE} immediately and the daemon is "
+            "signalled to reload. No Apply button needed.")
+        note.set_wrap(True)
+        note.set_xalign(0.0)
+        note.add_css_class('dim-label')
+        note.set_margin_start(12)
+        note.set_margin_end(12)
+        note.set_margin_top(4)
+        note.set_margin_bottom(8)
+        hint.add(note)
+
+    # --- Skin --------------------------------------------------------
+    def _build_skin_page(self) -> None:
+        gtk = GTK
+        page = gtk['Adw'].PreferencesPage.new()
+        page.set_title("Custom Background")
+        page.set_icon_name("preferences-desktop-wallpaper-symbolic")
+        self._add_page(page)
+
+        group = gtk['Adw'].PreferencesGroup.new()
+        group.set_title("  Window Skin")
+        group.set_description("  Optional custom background for this settings window")
+        page.add(group)
+
+        self._gui_bg_switch = gtk['Adw'].SwitchRow.new()
+        self._gui_bg_switch.set_title("Use custom background")
+        self._gui_bg_switch.set_subtitle(
+            "Apply the selected image, GIF, video, or colors")
+        self._gui_bg_switch.set_active(self.skin.get_bool('gui_skin_enabled'))
+        self._gui_bg_switch.connect('notify::active', self._on_gui_background_toggled)
+        group.add(self._gui_bg_switch)
+
+        choose_bg_btn = gtk['Gtk'].Button.new_with_label(
+            "Choose background (image, GIF, or video)")
+        choose_bg_btn.set_halign(gtk['Gtk'].Align.FILL)
+        choose_bg_btn.set_hexpand(True)
+        choose_bg_btn.set_margin_top(8)
+        choose_bg_btn.set_margin_bottom(8)
+        choose_bg_btn.connect('clicked', self._on_choose_gui_background_clicked)
+        group.add(choose_bg_btn)
+
+        clear_bg_btn = gtk['Gtk'].Button.new_with_label("Clear background media")
+        clear_bg_btn.set_halign(gtk['Gtk'].Align.FILL)
+        clear_bg_btn.set_hexpand(True)
+        clear_bg_btn.set_margin_bottom(8)
+        clear_bg_btn.connect('clicked', self._on_clear_gui_background_clicked)
+        group.add(clear_bg_btn)
+
+        bg_color_row = gtk['Adw'].ActionRow.new()
+        bg_color_row.set_title("Background color")
+        bg_color_row.set_subtitle("Solid color when no media is set")
+        bg_color_btn = self._create_color_button(
+            self.skin.get('gui_bg_color'), self._on_gui_bg_color_changed)
+        bg_color_row.add_suffix(bg_color_btn)
+        bg_color_row.set_activatable_widget(bg_color_btn)
+        group.add(bg_color_row)
+        self._gui_bg_color_btn = bg_color_btn
+
+        volume_row = gtk['Adw'].ActionRow.new()
+        volume_row.set_title("Background volume")
+        volume_row.set_subtitle("Audio for the video background")
+        volume_scale = gtk['Gtk'].Scale.new_with_range(
+            gtk['Gtk'].Orientation.HORIZONTAL, 0, 100, 1)
+        volume_scale.set_value(self.skin.get_int('gui_bg_volume'))
+        volume_scale.set_hexpand(True)
+        volume_scale.connect('value-changed', self._on_gui_bg_volume_changed)
+        volume_row.add_suffix(volume_scale)
+        volume_row.set_activatable_widget(volume_scale)
+        volume_row.set_sensitive(False)
+        group.add(volume_row)
+        self._gui_bg_volume_scale = volume_scale
+        self._gui_bg_volume_row = volume_row
+
+        font_row = gtk['Adw'].ActionRow.new()
+        font_row.set_title("Font color")
+        font_row.set_subtitle("Text color for labels")
+        font_btn = self._create_color_button(
+            self.skin.get('gui_font_color'), self._on_gui_font_color_changed)
+        font_row.add_suffix(font_btn)
+        font_row.set_activatable_widget(font_btn)
+        group.add(font_row)
+        self._gui_font_color_btn = font_btn
+
+        button_row = gtk['Adw'].ActionRow.new()
+        button_row.set_title("Button color")
+        button_row.set_subtitle("Button background when skin is active")
+        button_btn = self._create_color_button(
+            self.skin.get('gui_button_color'), self._on_gui_button_color_changed)
+        button_row.add_suffix(button_btn)
+        button_row.set_activatable_widget(button_btn)
+        group.add(button_row)
+        self._gui_button_color_btn = button_btn
+
+        opacity_row = gtk['Adw'].ActionRow.new()
+        opacity_row.set_title("Group overlay opacity")
+        opacity_row.set_subtitle("Dim group backgrounds for readability")
+        opacity_scale = gtk['Gtk'].Scale.new_with_range(
+            gtk['Gtk'].Orientation.HORIZONTAL, 0.0, 1.0, 0.05)
+        opacity_scale.set_value(float(self.skin.get('gui_group_opacity') or '0'))
+        opacity_scale.set_hexpand(True)
+        opacity_scale.connect('value-changed', self._on_gui_group_opacity_changed)
+        opacity_row.add_suffix(opacity_scale)
+        opacity_row.set_activatable_widget(opacity_scale)
+        group.add(opacity_row)
+        self._gui_group_opacity_scale = opacity_scale
+
+        overlay_row = gtk['Adw'].ComboRow.new()
+        overlay_row.set_title("Overlay tint")
+        overlay_row.set_subtitle("Color of the dimming layer behind groups")
+        model = gtk['Gtk'].StringList.new(["auto", "dark", "light"])
+        overlay_row.set_model(model)
+        overlay_row.set_selected(
+            self._get_index(model, self.skin.get('gui_overlay_mode')))
+        overlay_row.connect('notify::selected', self._on_gui_overlay_mode_changed)
+        group.add(overlay_row)
+        self._gui_overlay_row = overlay_row
+
+        reset_row = gtk['Adw'].ActionRow.new()
+        reset_row.set_title("Reset colors")
+        reset_row.set_subtitle("Clear color overrides, back to theme")
+        reset_btn = gtk['Gtk'].Button.new_with_label("Reset")
+        reset_btn.set_valign(gtk['Gtk'].Align.CENTER)
+        reset_btn.connect('clicked', self._on_reset_gui_colors_clicked)
+        reset_row.add_suffix(reset_btn)
+        reset_row.set_activatable_widget(reset_btn)
+        group.add(reset_row)
+
+    # ------------------------------------------------------------------
+    # Skin handlers (verbatim from Ultraspan, self.config -> self.skin)
+    # ------------------------------------------------------------------
+    def _on_gui_background_toggled(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        self.skin.set('gui_skin_enabled', str(row.get_active()).lower())
+        self._apply_gui_background()
+
+    def _on_choose_gui_background_clicked(self, btn) -> None:
+        gtk = GTK
+        dialog = gtk['Gtk'].FileDialog.new()
+        dialog.set_title("Select Background Image, GIF, or Video")
+
+        filters = gtk['Gio'].ListStore.new(gtk['Gtk'].FileFilter)
+        f = gtk['Gtk'].FileFilter.new()
+        f.set_name("Images, GIFs, and videos")
+        f.add_mime_type("image/*")
+        f.add_mime_type("video/*")
+        filters.append(f)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(f)
+
+        dialog.open(self, None, self._on_gui_background_file_response)
+
+    def _on_gui_background_file_response(self, dialog, result) -> None:
+        gtk = GTK
+        try:
+            file = dialog.open_finish(result)
+        except gtk['GLib'].Error:
+            return
+        if not file:
+            return
+        self.skin.set('gui_background', file.get_path())
+        if hasattr(self, '_gui_bg_switch') and not self._gui_bg_switch.get_active():
+            self._gui_bg_switch.set_active(True)
+        else:
+            self._apply_gui_background()
+
+    def _on_clear_gui_background_clicked(self, btn) -> None:
+        self.skin.set('gui_background', '')
+        self._current_bg_path = None
+        self._apply_gui_background()
+
+    def _on_gui_bg_color_changed(self, btn, *args) -> None:
+        if self._updating_widgets:
+            return
+        if getattr(self, '_bg_color_timeout', None):
+            GTK['GLib'].source_remove(self._bg_color_timeout)
+        self._bg_color_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_bg_color, btn)
+
+    def _commit_gui_bg_color(self, btn):
+        self._bg_color_timeout = None
+        self.skin.set('gui_bg_color', btn.props.rgba.to_string())
+        self.skin.set('gui_background', '')
+        self._current_bg_path = None
+        if hasattr(self, '_gui_bg_switch') and not self._gui_bg_switch.get_active():
+            self._gui_bg_switch.set_active(True)
+        else:
+            self._apply_gui_background()
+        return False
+
+    def _on_gui_font_color_changed(self, btn, *args) -> None:
+        if self._updating_widgets:
+            return
+        if getattr(self, '_font_color_timeout', None):
+            GTK['GLib'].source_remove(self._font_color_timeout)
+        self._font_color_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_font_color, btn)
+
+    def _commit_gui_font_color(self, btn):
+        self._font_color_timeout = None
+        self.skin.set('gui_font_color', btn.props.rgba.to_string())
+        self._apply_gui_background()
+        return False
+
+    def _on_gui_button_color_changed(self, btn, *args) -> None:
+        if self._updating_widgets:
+            return
+        if getattr(self, '_button_color_timeout', None):
+            GTK['GLib'].source_remove(self._button_color_timeout)
+        self._button_color_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_button_color, btn)
+
+    def _commit_gui_button_color(self, btn):
+        self._button_color_timeout = None
+        self.skin.set('gui_button_color', btn.props.rgba.to_string())
+        self._apply_gui_background()
+        return False
+
+    def _on_gui_group_opacity_changed(self, scale, *args) -> None:
+        if self._updating_widgets:
+            return
+        if getattr(self, '_opacity_timeout', None):
+            GTK['GLib'].source_remove(self._opacity_timeout)
+        self._opacity_timeout = GTK['GLib'].timeout_add(
+            400, self._commit_gui_group_opacity, scale)
+
+    def _commit_gui_group_opacity(self, scale):
+        self._opacity_timeout = None
+        self.skin.set('gui_group_opacity', str(scale.get_value()))
+        self._apply_gui_background()
+        return False
+
+    def _on_gui_overlay_mode_changed(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        val = row.get_model().get_string(row.get_selected())
+        self.skin.set('gui_overlay_mode', val)
+        self._apply_gui_background()
+
+    def _on_reset_gui_colors_clicked(self, btn) -> None:
+        self._updating_widgets = True
+        try:
+            self.skin.set('gui_font_color', '')
+            self.skin.set('gui_button_color', '')
+            self.skin.set('gui_bg_color', '')
+            rgba = GTK['Gdk'].RGBA()
+            rgba.parse('#000000')
+            if hasattr(self, '_gui_font_color_btn'):
+                self._gui_font_color_btn.props.rgba = rgba
+            if hasattr(self, '_gui_button_color_btn'):
+                self._gui_button_color_btn.props.rgba = rgba
+            if hasattr(self, '_gui_bg_color_btn'):
+                self._gui_bg_color_btn.props.rgba = rgba
+        finally:
+            self._updating_widgets = False
+        self._apply_gui_background()
+
+    def _on_gui_bg_volume_changed(self, scale, *args) -> None:
+        if self._updating_widgets:
+            return
+        if getattr(self, '_bg_volume_timeout', None):
+            GTK['GLib'].source_remove(self._bg_volume_timeout)
+        self._bg_volume_timeout = GTK['GLib'].timeout_add(
+            200, self._commit_gui_bg_volume, scale)
+
+    def _commit_gui_bg_volume(self, scale):
+        self._bg_volume_timeout = None
+        vol = int(scale.get_value())
+        self.skin.set('gui_bg_volume', str(vol))
+        if self._bg_media is not None:
+            try:
+                self._bg_media.set_volume(vol / 100.0)
+            except Exception:
+                pass
+        return False
+
+    # ------------------------------------------------------------------
+    # Fade-monitors change handlers
+    # ------------------------------------------------------------------
+    def _on_brightness_changed(self, key: str, scale) -> None:
+        if self._updating_widgets:
+            return
+        self._schedule_fade_set(key, lambda: f"{scale.get_value():.2f}")
+
+    def _on_gamma_changed(self, key: str, value: str) -> None:
+        if self._updating_widgets:
+            return
+        self._schedule_fade_set(key, lambda: value)
+
+    def _on_time_changed(self, key: str, value: str) -> None:
+        if self._updating_widgets:
+            return
+        self._schedule_fade_set(key, lambda: value)
+
+    def _on_spin_int_changed(self, key: str, spin) -> None:
+        if self._updating_widgets:
+            return
+        self._schedule_fade_set(key, lambda: str(int(spin.get_value())))
+
+    def _on_spin_float_changed(self, key: str, spin) -> None:
+        if self._updating_widgets:
+            return
+        self._schedule_fade_set(key, lambda: _fmt_float(spin.get_value(), 4))
+
+    def _on_gamma_enable_toggled(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        self._set_fade('ENABLE_GAMMA', 'true' if row.get_active() else 'false')
+        self._update_gamma_sensitivity()
+
+    def _on_idle_enable_toggled(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        self._set_fade('ENABLE_IDLE', 'true' if row.get_active() else 'false')
+        self._update_idle_sensitivity()
+
+    def _on_instant_toggled(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        # Figure out which switch this is
+        if row is self.instant_mouse_switch:
+            key = 'INSTANT_MOUSE_DIM'
+        elif row is self.instant_idle_switch:
+            key = 'INSTANT_IDLE_DIM'
+        elif row is self.instant_time_switch:
+            key = 'INSTANT_TIME_DIM'
+        else:
+            return
+        self._set_fade(key, 'true' if row.get_active() else 'false')
+        self._update_transition_sensitivity()
+
+    # ------------------------------------------------------------------
+    # Sensitivity helpers
+    # ------------------------------------------------------------------
+    def _update_gamma_sensitivity(self) -> None:
+        enabled = self.gamma_enable_switch.get_active()
+        self.day_gamma_row.set_sensitive(enabled)
+        self.night_gamma_row.set_sensitive(enabled)
+
+    def _update_idle_sensitivity(self) -> None:
+        enabled = self.idle_enable_switch.get_active()
+        self.idle_timeout_row.set_sensitive(enabled)
+
+    def _update_transition_sensitivity(self) -> None:
+        for instant, rows in (
+            (self.instant_mouse_switch, (self.mouse_steps_row, self.mouse_interval_row)),
+            (self.instant_idle_switch,  (self.idle_steps_row,  self.idle_interval_row)),
+            (self.instant_time_switch,  (self.time_steps_row,  self.time_interval_row)),
+        ):
+            sens = not instant.get_active()
+            for r in rows:
+                r.set_sensitive(sens)
+
+    # ------------------------------------------------------------------
+    # Status / toggles
+    # ------------------------------------------------------------------
+    def _refresh_status(self) -> None:
+        running = self._is_daemon_running()
+        data = self._read_status_json() if running else None
+        lines = []
+        if running:
+            lines.append("Daemon: RUNNING")
+            if data:
+                lines.append(f"Current state: {data.get('current_state', '?')}")
+                lines.append(f"Time state:    {data.get('time_state', '?')}")
+                lines.append(f"Active bright: {data.get('active_brightness', '?')}")
+                lines.append(f"Dim bright:    {data.get('dim_brightness', '?')}")
+                lines.append(f"Gamma:         {data.get('gamma', '?')} "
+                             f"(enabled: {data.get('gamma_enabled', False)})")
+                lines.append(f"Mouse dimming: {'ON' if data.get('mouse_dimming') else 'OFF'}")
+                lines.append(f"Idle dimming:  {'ON' if data.get('idle_dimming') else 'OFF'}")
+                monitors = data.get('monitors') or []
+                lines.append(f"Monitors ({len(monitors)}): "
+                             f"{', '.join(monitors) if monitors else 'none'}")
+            else:
+                lines.append("(status JSON not available — daemon may be starting)")
+        else:
+            lines.append("Daemon: NOT RUNNING")
+            lines.append("")
+            lines.append("Start the daemon by running 'fade-monitors' from a terminal,")
+            lines.append("or enable 'Start on login' below.")
+        self.status_label.set_text("\n".join(lines))
+
+        if hasattr(self, 'start_daemon_btn'):
+            self.start_daemon_btn.set_sensitive(not running)
+        if hasattr(self, 'stop_daemon_btn'):
+            self.stop_daemon_btn.set_sensitive(running)
+
+    def _refresh_toggles(self) -> None:
+        self._updating_widgets = True
+        try:
+            mouse_on = os.path.exists(MOUSE_TOGGLE_FILE)
+            idle_on = not os.path.exists(IDLE_TOGGLE_FILE)  # inverted!
+            if self.mouse_toggle.get_active() != mouse_on:
+                self.mouse_toggle.set_active(mouse_on)
+            if self.idle_toggle.get_active() != idle_on:
+                self.idle_toggle.set_active(idle_on)
+        finally:
+            self._updating_widgets = False
+
+    def _on_visible_page_changed(self, stack, pspec) -> None:
+        if stack.get_visible_child() != self.status_page:
+            return
+        self._refresh_status()
+
+    def _periodic_refresh(self) -> bool:
+        try:
+            if getattr(self, 'status_page', None) and \
+               self._view_stack.get_visible_child() == self.status_page:
+                self._refresh_status()
+            self._refresh_toggles()
+        except Exception:
+            pass
+        return True
+
+    def _on_mouse_toggle(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        self._run_fade_async(['toggle-mouse'])
+        GLib.timeout_add(500, self._after_toggle_refresh)
+
+    def _on_idle_toggle(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        self._run_fade_async(['toggle-idle'])
+        GLib.timeout_add(500, self._after_toggle_refresh)
+
+    def _after_toggle_refresh(self) -> bool:
+        self._refresh_toggles()
+        return False
+
+    def _on_status_refresh_clicked(self, btn) -> None:
+        btn.set_sensitive(False)
+        if self._is_daemon_running():
+            try:
+                open(STATUS_REQUEST_FILE, 'a').close()
+            except OSError:
+                pass
+        GLib.timeout_add(1500, self._finish_status_refresh, btn)
+
+    def _on_start_daemon_clicked(self, btn) -> None:
+        # Clear the stop flag (exactly like the applet)
+        if os.path.exists(STOP_FILE):
+            try: os.remove(STOP_FILE)
+            except OSError: pass
+
+        if not (os.path.isfile(FADE_SCRIPT) and os.access(FADE_SCRIPT, os.X_OK)):
+            print(f"[start] fade-monitors not found at {FADE_SCRIPT}", file=sys.stderr)
+            return
+
+        # Spawn detached (starts in the home dir, just like the applet)
+        try:
+            subprocess.Popen(
+                ['bash', FADE_SCRIPT],
+                cwd=os.path.expanduser('~'),
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+        except Exception as e:
+            print(f"[start] failed to spawn: {e}", file=sys.stderr)
+
+        btn.set_sensitive(False)
+        GLib.timeout_add(1000, self._finish_daemon_action)
+
+    def _on_stop_daemon_clicked(self, btn) -> None:
+        # Create the stop flag (exactly like the applet)
+        try:
+            open(STOP_FILE, 'w').close()
+        except OSError:
+            pass
+
+        # Kill the process (using the applet's exact pgrep pattern)
+        try:
+            subprocess.run(
+                ["pkill", "-f", "fade-monitors$"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+        except Exception as e:
+            print(f"[stop] failed: {e}", file=sys.stderr)
+
+        btn.set_sensitive(False)
+        GLib.timeout_add(1000, self._finish_daemon_action)
+
+    def _finish_daemon_action(self) -> bool:
+        self._refresh_status()
+        self._refresh_toggles()
+        return False
+
+    def _finish_status_refresh(self, btn) -> bool:
+        self._refresh_status()
+        self._refresh_toggles()
+        btn.set_sensitive(True)
+        return False
+
+    def _on_reload_clicked(self, btn) -> None:
+        try:
+            open(RELOAD_FLAG, 'a').close()
+        except OSError as e:
+            print(f"[reload] failed to touch reload flag: {e}", file=sys.stderr)
+        self._flash_button(btn, "Signalled")
+
+    # ------------------------------------------------------------------
+    # Autostart
+    # ------------------------------------------------------------------
+    def _is_autostart_enabled(self) -> bool:
+        return os.path.exists(AUTOSTART_FILE)
+
+    def _on_autostart_toggled(self, row, *args) -> None:
+        if self._updating_widgets:
+            return
+        enabled = row.get_active()
+        if enabled:
+            if not (os.path.isfile(FADE_SCRIPT) and os.access(FADE_SCRIPT, os.X_OK)):
+                print(f"[autostart] fade-monitors not found at {FADE_SCRIPT}",
+                      file=sys.stderr)
+            try:
+                os.makedirs(os.path.dirname(AUTOSTART_FILE), exist_ok=True)
+                os.makedirs(os.path.dirname(AUTOSTART_HELPER), exist_ok=True)
+                with open(AUTOSTART_HELPER, 'w') as f:
+                    f.write("#!/bin/bash\n")
+                    f.write("sleep 3\n")
+                    f.write(f"exec {FADE_SCRIPT}\n")
+                os.chmod(AUTOSTART_HELPER, 0o755)
+                with open(AUTOSTART_FILE, 'w') as f:
+                    f.write("[Desktop Entry]\n")
+                    f.write("Type=Application\n")
+                    f.write("Name=Fade-Monitors\n")
+                    f.write(f"Exec={AUTOSTART_HELPER}\n")
+                    f.write("NoDisplay=true\n")
+                    f.write("X-GNOME-Autostart-enabled=true\n")
+            except OSError as e:
+                print(f"[autostart] write failed: {e}", file=sys.stderr)
+        else:
+            for p in (AUTOSTART_FILE, AUTOSTART_HELPER):
+                try:
+                    os.remove(p)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    print(f"[autostart] remove {p} failed: {e}", file=sys.stderr)
+
+    # ------------------------------------------------------------------
+    # Sync widgets from config (called when config file changes externally)
+    # ------------------------------------------------------------------
+    def _set_time_spins(self, hh, mm, val: str) -> None:
+        try:
+            v = int(val)
+            hh.set_value(v // 100)
+            mm.set_value(v % 100)
+        except (ValueError, TypeError):
+            pass
+
+    def _set_gamma_spins(self, r, g, b, val: str) -> None:
+        try:
+            parts = val.split(':')
+            if len(parts) == 3:
+                r.set_value(float(parts[0]))
+                g.set_value(float(parts[1]))
+                b.set_value(float(parts[2]))
+        except (ValueError, TypeError):
+            pass
+
+    def _sync_widgets_from_config(self, *args) -> None:
+        self._updating_widgets = True
+        try:
+            self.config.reload()
+
+            # Brightness
+            for scale, label, key in (
+                (self.day_active_scale,   self.day_active_label,   'DAY_ACTIVE_BRIGHTNESS'),
+                (self.day_dim_scale,      self.day_dim_label,      'DAY_DIM_BRIGHTNESS'),
+                (self.night_active_scale, self.night_active_label, 'NIGHT_ACTIVE_BRIGHTNESS'),
+                (self.night_dim_scale,    self.night_dim_label,    'NIGHT_DIM_BRIGHTNESS'),
+                (self.idle_brightness_scale, self.idle_brightness_label, 'IDLE_BRIGHTNESS'),
+            ):
+                v = self.config.get_float(key)
+                scale.set_value(v)
+                label.set_text(f"{v:.2f}")
+
+            # Timing
+            self._set_time_spins(self.night_start_hh, self.night_start_mm,
+                                 self.config.get('NIGHT_START'))
+            self._set_time_spins(self.day_start_hh, self.day_start_mm,
+                                 self.config.get('DAY_START'))
+            self.idle_timeout_spin.set_value(self.config.get_int('IDLE_TIMEOUT'))
+            self.idle_enable_switch.set_active(self.config.get_bool('ENABLE_IDLE'))
+
+            # Gamma
+            self.gamma_enable_switch.set_active(self.config.get_bool('ENABLE_GAMMA'))
+            self._set_gamma_spins(self.day_gamma_r, self.day_gamma_g, self.day_gamma_b,
+                                  self.config.get('DAY_GAMMA'))
+            self._set_gamma_spins(self.night_gamma_r, self.night_gamma_g, self.night_gamma_b,
+                                  self.config.get('NIGHT_GAMMA'))
+
+            # Transitions
+            self.mouse_steps_spin.set_value(self.config.get_int('SMOOTH_DIM_MOUSE_STEPS'))
+            self.mouse_interval_spin.set_value(self.config.get_float('SMOOTH_DIM_MOUSE_INTERVAL'))
+            self.instant_mouse_switch.set_active(self.config.get_bool('INSTANT_MOUSE_DIM'))
+            self.idle_steps_spin.set_value(self.config.get_int('SMOOTH_DIM_IDLE_STEPS'))
+            self.idle_interval_spin.set_value(self.config.get_float('SMOOTH_DIM_IDLE_INTERVAL'))
+            self.instant_idle_switch.set_active(self.config.get_bool('INSTANT_IDLE_DIM'))
+            self.time_steps_spin.set_value(self.config.get_int('SMOOTH_DIM_TIME_STEPS'))
+            self.time_interval_spin.set_value(self.config.get_float('SMOOTH_DIM_TIME_INTERVAL'))
+            self.instant_time_switch.set_active(self.config.get_bool('INSTANT_TIME_DIM'))
+
+            # Polling
+            self.mouse_poll_spin.set_value(self.config.get_float('MOUSE_INTERVAL'))
+            self.idle_check_spin.set_value(self.config.get_int('IDLE_CHECK_INTERVAL'))
+            self.geom_check_spin.set_value(self.config.get_int('GEOM_INTERVAL'))
+            self.time_check_spin.set_value(self.config.get_int('TIME_CHECK_INTERVAL'))
+            self.safety_refresh_spin.set_value(self.config.get_int('SAFETY_REFRESH_INTERVAL'))
+
+            # Sensitivity
+            self._update_gamma_sensitivity()
+            self._update_idle_sensitivity()
+            self._update_transition_sensitivity()
+        finally:
+            self._updating_widgets = False
+
+    # ------------------------------------------------------------------
+    # File monitors
+    # ------------------------------------------------------------------
+    def _monitor_config(self) -> None:
+        gtk = GTK
+        def cb(file, other, event, data) -> None:
+            if event in (gtk['Gio'].FileMonitorEvent.CHANGED,
+                         gtk['Gio'].FileMonitorEvent.CHANGES_DONE_HINT,
+                         gtk['Gio'].FileMonitorEvent.CREATED):
+                gtk['GLib'].idle_add(self._sync_widgets_from_config)
+        if os.path.exists(FADE_CONFIG_FILE):
+            f = gtk['Gio'].File.new_for_path(FADE_CONFIG_FILE)
+            self.monitor = f.monitor(gtk['Gio'].FileMonitorFlags.NONE, None)
+            self.monitor.connect('changed', cb)
+        else:
+            # Watch the directory so we notice when the file appears
+            if os.path.isdir(GUI_CONFIG_DIR):
+                d = gtk['Gio'].File.new_for_path(GUI_CONFIG_DIR)
+                self.dir_monitor = d.monitor(gtk['Gio'].FileMonitorFlags.NONE, None)
+                def dir_cb(file, other, event, data) -> None:
+                    if not os.path.exists(FADE_CONFIG_FILE):
+                        return
+                    try:
+                        self.dir_monitor.disconnect_by_func(dir_cb)
+                    except Exception:
+                        pass
+                    self._monitor_config()
+                    gtk['GLib'].idle_add(self._sync_widgets_from_config)
+                self.dir_monitor.connect('changed', dir_cb)
+
+    def _monitor_toggles(self) -> None:
+        # We poll toggles + status on a 2s GLib timer in __init__,
+        # so no file monitors are needed here.
+        pass
+
+
+# ======================================================================
+# App
+# ======================================================================
+class FadeMonitorsApp:
+    def __init__(self) -> None:
+        gtk = GTK
+        self.app = gtk['Adw'].Application.new(
+            APP_ID, gtk['Gio'].ApplicationFlags.FLAGS_NONE)
+        self.app.connect('activate', self.do_activate)
+        self.window = None
+
+    def do_activate(self, app) -> None:
+        if not self.window:
+            self.window = FadeMonitorsWindow(self)
+        self.window.present()
+
+
+def main() -> int:
+    os.makedirs(GUI_CONFIG_DIR, exist_ok=True)
+    app = FadeMonitorsApp()
+    return app.app.run(sys.argv)
+
+
+if __name__ == '__main__':
+    main()
