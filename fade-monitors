@@ -1,7 +1,7 @@
 #!/bin/bash
 # -----------------------------
 # Enhanced Mouse-Based Multi-Monitor Dimming with Idle, Day/Night Modes, and Gamma Control
-# (version 1.1.1 with config file, live reload, CLI commands)
+# (version 1.1.2 with config file, live reload, CLI commands)
 # -----------------------------
 # Requires: xrandr, xdotool, xprintidle, bc
 # -----------------------------
@@ -14,6 +14,7 @@ CONFIG_FILE="${CONFIG_DIR}/config"
 RELOAD_FLAG="${HOME}/.fade_mouse.reload"
 STATUS_REQUEST="${HOME}/.fade_mouse.status-request"
 STATUS_FILE="${HOME}/.fade_mouse.status"
+JSON_STATUS_FILE="${HOME}/.fade_mouse.status.json"
 
 # ============================================================
 # DEFAULT VALUES (used when config key is missing)
@@ -358,22 +359,19 @@ if [[ $# -gt 0 ]]; then
         list-settings)
             # Request status from daemon
             touch "$STATUS_REQUEST" 2>/dev/null
-            # Wait up to 2 seconds for status file to appear
-            for i in {1..20}; do
-                if [ -f "$STATUS_FILE" ]; then
-                    cat "$STATUS_FILE"
-                    rm -f "$STATUS_FILE"
-                    break
-                fi
-                sleep 0.1
-            done
-            echo ""
-            echo "=== Configuration file ($CONFIG_FILE) ==="
-            if [ -f "$CONFIG_FILE" ]; then
-                cat "$CONFIG_FILE"
-            else
-                echo "(config file missing)"
-            fi
+         found=0
+         for i in {1..20}; do
+             if [ -f "$STATUS_FILE" ]; then
+                 cat "$STATUS_FILE"
+                 rm -f "$STATUS_FILE"
+                 found=1
+                 break
+             fi
+             sleep 0.1
+         done
+         if [ "$found" -eq 0 ]; then
+             echo "Warning: Daemon is not responding. Is it running?"
+         fi
             exit 0
             ;;
         reload)
@@ -472,6 +470,23 @@ restore_brightness() {
     for MON in "${MONITORS[@]}"; do
         xrandr --output "$MON" --brightness 1.0 --gamma 1.0:1.0:1.0 2>/dev/null
     done
+}
+
+write_json_status() {
+    # Build a simple JSON object from the current state variables
+    cat > "$JSON_STATUS_FILE" << JSONEOF
+{
+  "mouse_dimming": $( [ -f "$TOGGLE_FILE" ] && echo true || echo false ),
+  "idle_dimming": $( [ -f "$IDLE_TOGGLE_FILE" ] && echo false || echo true ),
+  "gamma_enabled": ${ENABLE_GAMMA},
+  "current_state": "$CURRENT_STATE",
+  "time_state": "$CURRENT_TIME_STATE",
+  "active_brightness": $CURRENT_ACTIVE_BRIGHTNESS,
+  "dim_brightness": $CURRENT_DIM_BRIGHTNESS,
+  "gamma": "$CURRENT_GAMMA",
+  "monitors": [ $(for m in "${MONITORS[@]}"; do echo "\"$m\""; done | paste -sd,) ]
+}
+JSONEOF
 }
 
 cleanup() {
@@ -1081,8 +1096,9 @@ if [ "$IDLE_TIMEOUT" -eq 0 ]; then
 fi
 
 # Print configuration (also on stderr)
-echo "Fade-Monitors is running..." >&2
 echo "Configuration loaded" >&2
+echo "Fade-Monitors is running..." >&2
+write_json_status   # <-- initial JSON write
 
 # ============================================================
 # MAIN LOOP
@@ -1106,6 +1122,15 @@ while true; do
             CURRENT_ACTIVE_BRIGHTNESS="$DAY_ACTIVE_BRIGHTNESS"
             CURRENT_DIM_BRIGHTNESS="$DAY_DIM_BRIGHTNESS"
             CURRENT_GAMMA="$DAY_GAMMA"
+        fi
+
+        # If gamma was just turned off, force-reset it immediately
+        if [ "$ENABLE_GAMMA" = false ]; then
+            for MON in "${MONITORS[@]}"; do
+                xrandr --output "$MON" --gamma 1.0:1.0:1.0 2>/dev/null &
+            done
+            wait
+            LAST_APPLIED_GAMMA="1.0:1.0:1.0"
         fi
 
         # Apply changes smoothly (just like a time-state change)
@@ -1155,6 +1180,7 @@ while true; do
             echo "Idle transition steps: $SMOOTH_DIM_IDLE_STEPS, interval: ${SMOOTH_DIM_IDLE_INTERVAL}s, instant: $INSTANT_IDLE_DIM"
             echo "Time transition steps: $SMOOTH_DIM_TIME_STEPS, interval: ${SMOOTH_DIM_TIME_INTERVAL}s, instant: $INSTANT_TIME_DIM"
         } > "$STATUS_FILE"
+        write_json_status
     fi
 
     # -------- Time state check --------
