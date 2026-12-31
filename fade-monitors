@@ -1,7 +1,7 @@
 #!/bin/bash
 # -----------------------------
 # Enhanced Mouse-Based Multi-Monitor Dimming with Idle, Day/Night Modes, and Gamma Control
-# (version 1.1.2 with config file, live reload, CLI commands)
+# (version 1.1.3 with config file, live reload, CLI commands)
 # -----------------------------
 # Requires: xrandr, xdotool, xprintidle, bc
 # -----------------------------
@@ -33,8 +33,8 @@ set_defaults() {
 
     # Gamma control
     DEFAULT_ENABLE_GAMMA=false
-    DEFAULT_DAY_GAMMA="1.0:1.0:1.0"
-    DEFAULT_NIGHT_GAMMA="1.0:0.85:0.1"
+    DEFAULT_DAY_GAMMA="0.92:0.82:0.98"
+    DEFAULT_NIGHT_GAMMA="0.92:0.82:0.98"
 
     # Idle settings
     DEFAULT_IDLE_TIMEOUT=90
@@ -135,8 +135,8 @@ DAY_START=0730
 
 # Gamma control (true/false)
 ENABLE_GAMMA=false
-DAY_GAMMA=1.0:1.0:1.0
-NIGHT_GAMMA=1.0:0.85:0.1
+DAY_GAMMA=0.92:0.82:0.98
+NIGHT_GAMMA=0.92:0.82:0.98
 
 # Idle settings
 IDLE_TIMEOUT=90
@@ -770,7 +770,7 @@ apply_minimum_brightness() {
 
 # Smooth transition function (time mode interpolates gamma, idle gamma fade separate)
 smooth_transition() {
-    local mode="$1"  # "mouse", "idle", or "time"
+    local mode="$1"  # "mouse", "idle", "time", or "reload"
 
     local steps interval instant
     case "$mode" in
@@ -788,6 +788,14 @@ smooth_transition() {
             steps="$SMOOTH_DIM_TIME_STEPS"
             interval="$SMOOTH_DIM_TIME_INTERVAL"
             instant="$INSTANT_TIME_DIM"
+            ;;
+        "reload")
+            # GUI-triggered reload: apply instantly (one parallel xrandr
+            # call per monitor) — matches the applet's INSTANT_MOUSE_DIM
+            # behaviour. Avoids the 20-step strobe from smooth "time".
+            steps=1
+            interval=0
+            instant=true
             ;;
         *)
             return 1
@@ -821,11 +829,13 @@ smooth_transition() {
             MON_CURRENT_BRIGHT["$MON"]="${MON_TARGET_BRIGHT[$MON]}"
             brightness_args+=("$MON" "${MON_TARGET_BRIGHT[$MON]}")
         done
-        if [ "$mode" = "time" ] && [ "$ENABLE_GAMMA" = true ]; then
-            parallel_xrandr_brightness "${brightness_args[@]}"
-            apply_gamma
-        else
-            parallel_xrandr_brightness "${brightness_args[@]}"
+        parallel_xrandr_brightness "${brightness_args[@]}"
+        # parallel_xrandr_brightness already includes --gamma when
+        # ENABLE_GAMMA=true — just record it as applied rather than
+        # calling apply_gamma again (which would do an extra xrandr
+        # roundtrip on every reload).
+        if [ "$ENABLE_GAMMA" = true ]; then
+            LAST_APPLIED_GAMMA="$CURRENT_GAMMA"
         fi
         exec 10>&-
         return 0
@@ -1006,6 +1016,7 @@ apply_active_brightness() {
 
 # Time‑based transition – now passes gamma start/target to smooth_transition
 apply_time_transition() {
+    local transition_mode="${1:-time}"
     if [ ! -f "$TOGGLE_FILE" ]; then
         for MON in "${MONITORS[@]}"; do
             MON_TARGET_BRIGHT["$MON"]="$CURRENT_ACTIVE_BRIGHTNESS"
@@ -1039,7 +1050,7 @@ apply_time_transition() {
         TARGET_GAMMA="$CURRENT_GAMMA"
     fi
 
-    smooth_transition "time"
+    smooth_transition "$transition_mode"
 }
 
 # ============================================================
@@ -1133,21 +1144,18 @@ while true; do
             LAST_APPLIED_GAMMA="1.0:1.0:1.0"
         fi
 
-        # Apply changes smoothly (just like a time-state change)
+        # Apply changes INSTANTLY — GUI-triggered reload shouldn't strobe
+        # the monitor with 20 xrandr calls in a row. Matches the applet's
+        # instant mouse-dim feel (INSTANT_MOUSE_DIM=true default).
         if [ "$CURRENT_STATE" = "active" ]; then
-            apply_time_transition
+            apply_time_transition "reload"
         else
-            # Idle: re-apply idle brightness; gamma will be handled by
-            # smooth_gamma_transition if needed
+            # Idle: apply IDLE_BRIGHTNESS instantly. Gamma, if enabled,
+            # also changes instantly — no separate smooth_gamma_transition.
             for MON in "${MONITORS[@]}"; do
                 MON_TARGET_BRIGHT["$MON"]="$IDLE_BRIGHTNESS"
             done
-            if [ "$ENABLE_GAMMA" = true ] && \
-               [ "$CURRENT_GAMMA" != "$LAST_APPLIED_GAMMA" ]; then
-                smooth_gamma_transition
-            else
-                smooth_transition "idle"
-            fi
+            smooth_transition "reload"
         fi
     fi
 
