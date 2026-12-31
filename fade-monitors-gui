@@ -3,7 +3,7 @@
 # Fade-Monitors GTK GUI
 # ============================================
 # Based on Ultraspan GTK GUI (com.github.hisovereign.ultraspan)
-# Version 1.0.0
+# Version 1.0.1
 #
 # Requires: the `fade-monitors` bash script, GTK4, libadwaita 1.x
 # Optional: ffmpeg / ffprobe for video skin backgrounds + thumbnails
@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -56,9 +55,6 @@ STOP_FILE           = os.path.expanduser('~/.fade_mouse_stopped')
 
 AUTOSTART_FILE   = os.path.expanduser('~/.config/autostart/fade-monitors.desktop')
 AUTOSTART_HELPER = os.path.expanduser('~/.local/bin/fade-monitors-autostart')
-
-THUMBNAIL_CACHE = os.path.expanduser('~/.cache/fade-monitors/thumbnails')
-THUMB_W, THUMB_H = 128, 72
 
 # --- Defaults (must match the bash script's set_defaults) -----------
 FADE_DEFAULTS = {
@@ -174,8 +170,7 @@ class GuiSkinConfig:
         os.makedirs(GUI_CONFIG_DIR, exist_ok=True)
         tmp = GUI_CONFIG_FILE + '.tmp'
         with open(tmp, 'w') as f:
-            for k, v in self.values.items():
-                f.write(f"{k}={v}\n")
+            f.writelines(f"{k}={v}\n" for k, v in self.values.items())
         os.replace(tmp, GUI_CONFIG_FILE)
 
     def get(self, key: str) -> str:
@@ -667,46 +662,80 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
             self._gif_tick()
             return
 
+        # Video via Gtk.MediaFile (needs GStreamer).
         if lower.endswith(('.mp4', '.webm', '.mkv', '.mov', '.avi')):
             if hasattr(self, '_gui_bg_volume_row'):
                 self._gui_bg_volume_row.set_sensitive(False)
+
             try:
                 media = GTK['Gtk'].MediaFile.new_for_filename(path)
                 media.set_loop(True)
                 media.set_volume(self.skin.get_int('gui_bg_volume') / 100.0)
+
+                # GTK 4.18 (Mint 27): notify::ended doesn't fire AND
+                # get_timestamp() stays at duration after EOS — it doesn't
+                # reset to 0 after seek(0). Poll with a duration guard so
+                # we restart after a full playthrough instead of every tick.
+                _poll_state = {'last_restart_us': 0}
+
+                def _poll_media(m, p):
+                    if getattr(self, '_current_bg_path', None) != p:
+                        return False
+                    try:
+                        ended = bool(m.get_ended())
+                        if not ended:
+                            dur = m.get_duration()
+                            ts = m.get_timestamp()
+                            if dur > 0 and ts > 0 and ts >= dur - 50_000:
+                                now_us = GLib.get_monotonic_time()
+                                if now_us - _poll_state['last_restart_us'] > int(dur * 1.05):
+                                    ended = True
+                        if ended:
+                            print("[bg] poll restart", file=sys.stderr)
+                            m.seek(0)
+                            m.set_playing(True)
+                            _poll_state['last_restart_us'] = GLib.get_monotonic_time()
+                    except Exception as e:
+                        print(f"[bg] poll failed: {e}", file=sys.stderr)
+                    return True
+
+                GTK['GLib'].timeout_add(100, _poll_media, media, path)
+
                 media.set_playing(True)
                 self._bg_picture.set_paintable(media)
                 self._bg_media = media
                 self._probe_audio_async(path)
-                return
-            except Exception as e:
-                print(f"[bg] media failed: {e}", file=sys.stderr)
-            try:
-                os.makedirs(THUMBNAIL_CACHE, exist_ok=True)
-            except OSError:
-                pass
-            frame_path = os.path.join(THUMBNAIL_CACHE, "bg_video_frame.png")
-            try:
-                subprocess.run(
-                    ['ffmpeg', '-y', '-loglevel', 'error', '-ss', '0',
-                     '-i', path, '-vframes', '1', frame_path],
-                    capture_output=True, timeout=10, check=False
-                )
-                if os.path.exists(frame_path):
-                    self._bg_picture.set_filename(frame_path)
-                    return
-            except Exception as e:
-                print(f"[bg] ffmpeg fallback failed: {e}", file=sys.stderr)
-            self._bg_picture.set_paintable(None)
-            return
 
-        if hasattr(self, '_gui_bg_volume_row'):
-            self._gui_bg_volume_row.set_sensitive(False)
-        try:
-            self._bg_picture.set_filename(path)
-        except Exception as e:
-            print(f"[bg] load failed: {e}", file=sys.stderr)
-            self._bg_picture.set_paintable(None)
+                # --- GTK4 RENDERING BUG DETECTOR ---
+                def _check_video_dimensions():
+                    if getattr(self, '_current_bg_path', None) != path:
+                        return False
+                    
+                    is_broken = False
+                    err = media.get_error()
+                    
+                    if err is not None:
+                        print(f"[bg] >>> MediaFile Error: {err.message}", file=sys.stderr)
+                        is_broken = True
+                    elif media.get_intrinsic_width() == 0:
+                        print("[bg] >>> MediaFile loaded but width is 0 (Renderer Bug).", file=sys.stderr)
+                        is_broken = True
+
+                    if is_broken:
+                        print("[bg] >>> Triggering GIF fallback...", file=sys.stderr)
+                        self._transcode_video_to_gif_async(path)
+                    else:
+                        print(f"[bg] >>> Video playing normally (Width: {media.get_intrinsic_width()})", file=sys.stderr)
+                    return False
+                
+                # Wait 2 seconds for the VM to fully process the video
+                GTK['GLib'].timeout_add(2000, _check_video_dimensions)
+                return
+
+            except Exception as e:
+                print(f"[bg] media creation failed immediately: {e}", file=sys.stderr)
+                self._transcode_video_to_gif_async(path)
+                return
 
     def _gif_tick(self) -> bool:
         if self._gif_iter is None:
@@ -734,6 +763,37 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
             pass
         self._gif_tick_id = GTK['GLib'].timeout_add(delay, self._gif_tick)
         return False
+
+    def _transcode_video_to_gif_async(self, video_path: str) -> None:
+        def _worker():
+            cache_dir = os.path.expanduser('~/.cache/fade-monitors')
+            os.makedirs(cache_dir, exist_ok=True)
+            gif_path = os.path.join(cache_dir, "bg_fallback.gif")
+
+            print(f"[bg] >>> Transcoding video to GIF fallback in background: {video_path}",
+                  file=sys.stderr)
+            try:
+                res = subprocess.run([
+                    'ffmpeg', '-y', '-loglevel', 'error',
+                    '-threads', '2',
+                    '-t', '10', '-i', video_path,
+                    '-vf', "scale='min(640,iw)':-1,fps=10",
+                    '-loop', '0', gif_path
+                ], capture_output=True, text=True, timeout=30, check=False)
+
+                if res.returncode != 0:
+                    print(f"[bg] >>> ffmpeg failed: {res.stderr}", file=sys.stderr)
+                elif os.path.exists(gif_path) and os.path.getsize(gif_path) > 0:
+                    print(f"[bg] >>> GIF created: {gif_path}", file=sys.stderr)
+                    GTK['GLib'].idle_add(self._on_gif_transcode_done, video_path, gif_path)
+            except Exception as e:
+                print(f"[bg] >>> GIF transcode failed: {e}", file=sys.stderr)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_gif_transcode_done(self, original_video_path: str, gif_path: str) -> bool:
+        if getattr(self, '_current_bg_path', None) == original_video_path:
+            self._set_background_media(gif_path)
 
     def _apply_gui_background(self, force_off: bool = False) -> None:
         if not hasattr(self, '_background_provider'):
