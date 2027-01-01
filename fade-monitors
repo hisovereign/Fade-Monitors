@@ -34,7 +34,7 @@ set_defaults() {
     # Gamma control
     DEFAULT_ENABLE_GAMMA=false
     DEFAULT_DAY_GAMMA="0.92:0.82:0.98"
-    DEFAULT_NIGHT_GAMMA="0.92:0.82:0.98"
+    DEFAULT_NIGHT_GAMMA="1.0:0.85:0.1"
 
     # Idle settings
     DEFAULT_IDLE_TIMEOUT=90
@@ -136,7 +136,7 @@ DAY_START=0730
 # Gamma control (true/false)
 ENABLE_GAMMA=false
 DAY_GAMMA=0.92:0.82:0.98
-NIGHT_GAMMA=0.92:0.82:0.98
+NIGHT_GAMMA=1.0:0.85:0.1
 
 # Idle settings
 IDLE_TIMEOUT=90
