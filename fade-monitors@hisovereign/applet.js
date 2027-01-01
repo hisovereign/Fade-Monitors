@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Fade-Monitors applet — Copyright (c) 2026 hisovereign
 const Applet = imports.ui.applet;
 const PopupMenu = imports.ui.popupMenu;
 const GLib = imports.gi.GLib;
@@ -12,7 +14,22 @@ const MOUSE_TOGGLE_FILE = HOME + "/.fade_mouse_enabled";
 const IDLE_TOGGLE_FILE = HOME + "/.idle_dim_enabled";
 const STOP_FILE = HOME + "/.fade_mouse_stopped";
 const SCRIPT_NAME = "fade-monitors";
-const SCRIPT_PATH = HOME + "/.local/bin/" + SCRIPT_NAME;
+function _find_script_path() {
+    const fromPath = GLib.find_program_in_path(SCRIPT_NAME);
+    if (fromPath) return fromPath;
+    const candidates = [
+        HOME + "/.local/bin/" + SCRIPT_NAME,
+        "/usr/bin/" + SCRIPT_NAME,
+        "/usr/local/bin/" + SCRIPT_NAME,
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+        if (GLib.file_test(candidates[i], GLib.FileTest.IS_EXECUTABLE)) {
+            return candidates[i];
+        }
+    }
+    return candidates[0];
+}
+const SCRIPT_PATH = _find_script_path();
 const CONFIG_PATH = HOME + "/.config/fade-monitors/config";
 const GITHUB_URL = "https://github.com/hisovereign/Fade-Monitors";
 
@@ -324,7 +341,7 @@ class FadeMonitorsApplet extends Applet.IconApplet {
     _isScriptRunning() {
         try {
             let [ok, stdout] = GLib.spawn_sync(null, ["pgrep", "-f", SCRIPT_NAME + "$"], null, GLib.SpawnFlags.SEARCH_PATH, null);
-            return ok && stdout.toString().trim().length > 0;
+            return ok && new TextDecoder("utf-8").decode(stdout).trim().length > 0;
         } catch (e) { return false; }
     }
 
