@@ -67,7 +67,7 @@ FADE_DEFAULTS = {
     'DAY_START':                '0730',
     'ENABLE_GAMMA':             'false',
     'DAY_GAMMA':                '0.92:0.82:0.98',
-    'NIGHT_GAMMA':              '0.92:0.82:0.98',
+    'NIGHT_GAMMA':              '1.0:0.85:0.1',
     'IDLE_TIMEOUT':             '90',
     'ENABLE_IDLE':              'true',
     'SMOOTH_DIM_MOUSE_STEPS':   '10',
@@ -478,7 +478,7 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
         self._view_stack.set_vexpand(True)
         self._view_stack.set_hexpand(True)
 
-        title_widget = gtk['Adw'].WindowTitle.new("Fade-Monitors Settings", "")
+        title_widget = gtk['Adw'].WindowTitle.new("Fade-Monitors", "")
         header = gtk['Adw'].HeaderBar.new()
         header.set_title_widget(title_widget)
 
@@ -736,6 +736,37 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
                 print(f"[bg] media creation failed immediately: {e}", file=sys.stderr)
                 self._transcode_video_to_gif_async(path)
                 return
+
+        # Static images (jpg / png / webp / bmp / tiff / …) — load
+        # directly into the Picture widget. GIFs and videos already
+        # returned above, so anything reaching here is a still image.
+        if hasattr(self, '_gui_bg_volume_row'):
+            self._gui_bg_volume_row.set_sensitive(False)
+
+        if lower.endswith('.webp'):
+            # Static or animated WebP — extract the first frame via
+            # ffmpeg for reliability (GdkPixbuf's animated WebP support
+            # is patchy on some distros; a static frame always works).
+            try:
+                cache_dir = os.path.expanduser('~/.cache/fade-monitors')
+                os.makedirs(cache_dir, exist_ok=True)
+                frame_path = os.path.join(cache_dir, "bg_webp_frame.png")
+                subprocess.run(
+                    ['ffmpeg', '-y', '-loglevel', 'error', '-i', path,
+                     '-vframes', '1', frame_path],
+                    capture_output=True, timeout=10, check=False
+                )
+                if os.path.exists(frame_path):
+                    self._bg_picture.set_filename(frame_path)
+                    return
+            except Exception as e:
+                print(f"[bg] webp frame extraction failed: {e}", file=sys.stderr)
+
+        try:
+            self._bg_picture.set_filename(path)
+        except Exception as e:
+            print(f"[bg] load failed: {e}", file=sys.stderr)
+            self._bg_picture.set_paintable(None)
 
     def _gif_tick(self) -> bool:
         if self._gif_iter is None:
@@ -1029,6 +1060,34 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
         page.set_title("Brightness")
         page.set_icon_name("display-brightness-symbolic")
         self._add_page(page)
+
+        # Daemon status indicator — visible on the first-loaded tab
+        status_group = gtk['Adw'].PreferencesGroup.new()
+        page.add(status_group)
+
+        self.brightness_status_row = gtk['Adw'].ActionRow.new()
+        self.brightness_status_row.set_title("Daemon")
+        _running0 = self._is_daemon_running()
+        self.brightness_status_row.set_subtitle(
+            "RUNNING" if _running0 else "stopped")
+
+        _btn_box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 6)
+        _btn_box.set_valign(gtk['Gtk'].Align.CENTER)
+
+        self.brightness_start_btn = gtk['Gtk'].Button.new_with_label("Start")
+        self.brightness_start_btn.add_css_class("suggested-action")
+        self.brightness_start_btn.set_sensitive(not _running0)
+        self.brightness_start_btn.connect('clicked', self._on_start_daemon_clicked)
+        _btn_box.append(self.brightness_start_btn)
+
+        self.brightness_stop_btn = gtk['Gtk'].Button.new_with_label("Stop")
+        self.brightness_stop_btn.add_css_class("destructive-action")
+        self.brightness_stop_btn.set_sensitive(_running0)
+        self.brightness_stop_btn.connect('clicked', self._on_stop_daemon_clicked)
+        _btn_box.append(self.brightness_stop_btn)
+
+        self.brightness_status_row.add_suffix(_btn_box)
+        status_group.add(self.brightness_status_row)
 
         group = gtk['Adw'].PreferencesGroup.new()
         group.set_title("  Day")
@@ -1815,12 +1874,23 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
             return
         self._refresh_status()
 
+    def _update_brightness_status(self) -> None:
+        if not hasattr(self, 'brightness_status_row'):
+            return
+        running = self._is_daemon_running()
+        self.brightness_status_row.set_subtitle("RUNNING" if running else "stopped")
+        if hasattr(self, 'brightness_start_btn'):
+            self.brightness_start_btn.set_sensitive(not running)
+        if hasattr(self, 'brightness_stop_btn'):
+            self.brightness_stop_btn.set_sensitive(running)
+
     def _periodic_refresh(self) -> bool:
         try:
             if getattr(self, 'status_page', None) and \
                self._view_stack.get_visible_child() == self.status_page:
                 self._refresh_status()
             self._refresh_toggles()
+            self._update_brightness_status()
         except Exception:
             pass
         return True
@@ -1899,6 +1969,7 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
     def _finish_daemon_action(self) -> bool:
         self._refresh_status()
         self._refresh_toggles()
+        self._update_brightness_status()
         return False
 
     def _finish_status_refresh(self, btn) -> bool:
