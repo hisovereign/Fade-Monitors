@@ -1,7 +1,7 @@
 #!/bin/bash
 # -----------------------------
 # Enhanced Mouse-Based Multi-Monitor Dimming with Idle, Day/Night Modes, and Gamma Control
-# (version 1.1.3 with config file, live reload, CLI commands)
+# (version 1.1.4 with config file, live reload, CLI commands)
 # -----------------------------
 # Requires: xrandr, xdotool, xprintidle, bc
 # -----------------------------
@@ -1024,7 +1024,26 @@ apply_time_transition() {
     else
         local active_mon="$LAST_ACTIVE_MON"
         if [ -z "$active_mon" ] && [ ${#MONITORS[@]} -gt 0 ]; then
-            active_mon="${MONITORS[0]}"
+            # LAST_ACTIVE_MON is empty — usually because dimming was just
+            # toggled on from off-state (apply_active_brightness clears
+            # it in the off branch). Detect from current mouse position
+            # instead of falling back to monitor 0 — the fallback made
+            # reloads dim the wrong monitor whenever the mouse was on a
+            # non-primary display, then get corrected on the next
+            # apply_active_brightness tick.
+            get_mouse_position
+            for MON in "${MONITORS[@]}"; do
+                if [ "$X" -ge "${MON_X1[$MON]}" ] && \
+                   [ "$X" -lt "${MON_X2[$MON]}" ] && \
+                   [ "$Y" -ge "${MON_Y1[$MON]}" ] && \
+                   [ "$Y" -lt "${MON_Y2[$MON]}" ]; then
+                    active_mon="$MON"
+                    break
+                fi
+            done
+            if [ -z "$active_mon" ]; then
+                active_mon="${MONITORS[0]}"
+            fi
         fi
         for MON in "${MONITORS[@]}"; do
             local target is_dimmed=false
