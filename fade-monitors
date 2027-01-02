@@ -1,7 +1,7 @@
 #!/bin/bash
 # -----------------------------
 # Enhanced Mouse-Based Multi-Monitor Dimming with Idle, Day/Night Modes, and Gamma Control
-# (version 1.1.4 with config file, live reload, CLI commands)
+# (version 1.1.5 with config file, live reload, CLI commands)
 # -----------------------------
 # Requires: xrandr, xdotool, xprintidle, bc
 # -----------------------------
@@ -258,8 +258,13 @@ if [[ $# -gt 0 ]]; then
                 touch "$TOGGLE_FILE"
                 echo "Mouse dimming ON"
             fi
-            # Tell daemon to reload (it will notice toggle change)
-            touch "$RELOAD_FLAG" 2>/dev/null
+            # No RELOAD_FLAG: the daemon's main loop reads the toggle
+            # file on its next apply_active_brightness pass (≤ MOUSE_INTERVAL
+            # later). Touching RELOAD_FLAG also made the daemon run
+            # load_config and re-derive CURRENT_*_BRIGHTNESS from the
+            # config — which reset brightness values to whatever the
+            # config file had, instead of the values currently applied.
+            # The applet toggles worked because they didn't reload.
             exit 0
             ;;
         toggle-idle)
@@ -270,7 +275,8 @@ if [[ $# -gt 0 ]]; then
                 touch "$IDLE_TOGGLE_FILE"
                 echo "Idle dimming OFF"
             fi
-            touch "$RELOAD_FLAG" 2>/dev/null
+            # Same reasoning as toggle-mouse: the daemon main loop
+            # handles the toggle file state; no config reload needed.
             exit 0
             ;;
         set)
