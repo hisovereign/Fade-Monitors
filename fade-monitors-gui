@@ -3,7 +3,7 @@
 # Fade-Monitors GTK GUI
 # ============================================
 # Based on Ultraspan GTK GUI (com.github.hisovereign.ultraspan)
-# Version 1.0.1
+# Version 1.0.2
 #
 # Requires: the `fade-monitors` bash script, GTK4, libadwaita 1.x
 # Optional: ffmpeg / ffprobe for video skin backgrounds + thumbnails
@@ -43,6 +43,90 @@ FADE_SCRIPT = (
     or shutil.which('fade-monitors')
     or os.path.expanduser('~/.local/bin/fade-monitors')
 )
+FADE_CMD = shutil.which('fade-monitors') or FADE_SCRIPT
+
+
+# ----------------------------------------------------------------------
+# Cinnamon custom-keybinding helpers
+# ----------------------------------------------------------------------
+_KB_SCHEMA = 'org.cinnamon.desktop.keybindings'
+_KB_CUSTOM_SCHEMA = 'org.cinnamon.desktop.keybindings.custom-keybinding'
+_KB_CUSTOM_PATH = '/org/cinnamon/desktop/keybindings/custom-keybindings/{slot}/'
+
+
+def _kb_settings():
+    return Gio.Settings.new(_KB_SCHEMA)
+
+
+def _kb_slot_settings(slot: str):
+    return Gio.Settings.new_with_path(
+        _KB_CUSTOM_SCHEMA, _KB_CUSTOM_PATH.format(slot=slot))
+
+
+def _kb_find_slot(needle: str):
+    main = _kb_settings()
+    for slot in main.get_strv('custom-list'):
+        if slot == '__dummy__':
+            continue
+        s = _kb_slot_settings(slot)
+        if needle in s.get_string('command'):
+            return slot
+    return None
+
+
+def _kb_reload():
+    """Cinnamon only re-reads custom shortcuts when custom-list content
+    changes — 'touching' it is not enough. Reverse the list (same
+    approach Cinnamon's own settings code uses). Ensure at least two
+    entries so reversing always produces a change."""
+    main = _kb_settings()
+    cur = [x for x in main.get_strv('custom-list') if x != '__dummy__']
+    if len(cur) < 2:
+        cur.append('__dummy__')
+    cur.reverse()
+    main.set_strv('custom-list', cur)
+
+
+def _kb_ensure_slot(needle: str, name: str, command: str) -> str:
+    slot = _kb_find_slot(needle)
+    if slot:
+        s = _kb_slot_settings(slot)
+        s.set_string('name', name)
+        s.set_string('command', command)
+        return slot
+    main = _kb_settings()
+    cur = [x for x in main.get_strv('custom-list') if x != '__dummy__']
+    i = 0
+    while f'custom{i}' in cur:
+        i += 1
+    slot = f'custom{i}'
+    s = _kb_slot_settings(slot)
+    s.set_string('name', name)
+    s.set_string('command', command)
+    s.set_strv('binding', [])
+    main.set_strv('custom-list', cur + [slot])
+    return slot
+
+
+def _kb_get_accel(needle: str) -> str:
+    slot = _kb_find_slot(needle)
+    if not slot:
+        return ''
+    b = _kb_slot_settings(slot).get_strv('binding')
+    return b[0] if b else ''
+
+
+def _kb_set_accel(needle: str, name: str, command: str, accel: str) -> None:
+    slot = _kb_ensure_slot(needle, name, command)
+    _kb_slot_settings(slot).set_strv('binding', [accel] if accel else [])
+    Gio.Settings.sync()      # block until dconf has the new binding
+    _kb_reload()
+
+
+def _kb_pretty(accel: str) -> str:
+    if not accel:
+        return 'Not set'
+    return accel.replace('<', '').replace('>', '+').strip('+').upper()
 
 STATUS_JSON_FILE    = os.path.expanduser('~/.fade_mouse.status.json')
 STATUS_REQUEST_FILE = os.path.expanduser('~/.fade_mouse.status-request')
@@ -1143,6 +1227,177 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
         )
         group_i.add(row)
 
+    # --- Shortcuts ---------------------------------------------------
+    def _build_shortcuts_group(self, gtk, page) -> None:
+        group = gtk['Adw'].PreferencesGroup.new()
+        group.set_title("  Shortcuts")
+        group.set_description(
+            "  Cinnamon custom shortcuts that run fade-monitors commands")
+        page.add(group)
+
+        self._shortcut_rows = {}
+        for key, title, needle, command, name in (
+            ('mouse', 'Toggle mouse dimming', 'toggle-mouse',
+             f'{FADE_CMD} toggle-mouse',
+             'Fade Monitors - mouse dimming toggle'),
+            ('idle', 'Toggle idle dimming', 'toggle-idle',
+             f'{FADE_CMD} toggle-idle',
+             'Fade Monitors - idle dimming toggle'),
+        ):
+            row = gtk['Adw'].ActionRow.new()
+            row.set_title(title)
+
+            btn_box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 6)
+            btn_box.set_valign(gtk['Gtk'].Align.CENTER)
+
+            set_btn = gtk['Gtk'].Button.new_with_label("Set…")
+            set_btn.connect(
+                'clicked',
+                lambda _b, k=key, n=needle, c=command, nm=name:
+                    self._on_set_shortcut(k, n, c, nm))
+            btn_box.append(set_btn)
+
+            clear_btn = gtk['Gtk'].Button.new_with_label("Clear")
+            clear_btn.connect(
+                'clicked',
+                lambda _b, k=key, n=needle, c=command, nm=name:
+                    self._on_clear_shortcut(k, n, c, nm))
+            btn_box.append(clear_btn)
+
+            row.add_suffix(btn_box)
+            group.add(row)
+            self._shortcut_rows[key] = (row, needle, command, name)
+
+        self._refresh_shortcut_rows()
+
+    def _refresh_shortcut_rows(self) -> None:
+        if not hasattr(self, '_shortcut_rows'):
+            return
+        for _key, (row, needle, command, _name) in self._shortcut_rows.items():
+            accel = _kb_get_accel(needle)
+            row.set_subtitle(
+                f"Shortcut: {_kb_pretty(accel)}  ·  runs {command}")
+
+    def _on_set_shortcut(self, key, needle, command, name) -> None:
+        current = _kb_get_accel(needle)
+        def _done(accel):
+            if accel is None:
+                return
+            _kb_set_accel(needle, name, command, accel)
+            self._refresh_shortcut_rows()
+        self._prompt_for_accel(f"Set shortcut — {needle}", current, _done)
+
+    def _on_clear_shortcut(self, key, needle, command, name) -> None:
+        _kb_set_accel(needle, name, command, '')
+        self._refresh_shortcut_rows()
+
+    def _prompt_for_accel(self, title: str, current: str, on_done) -> None:
+        gtk = GTK
+        win = gtk['Gtk'].Window.new()
+        win.set_title(title)
+        win.set_modal(True)
+        win.set_transient_for(self)
+        win.set_default_size(380, 150)
+        win.set_resizable(False)
+
+        hb = gtk['Adw'].HeaderBar.new()
+        hb.set_show_start_title_buttons(False)
+        hb.set_show_end_title_buttons(False)
+
+        box = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.VERTICAL, 12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        lbl = gtk['Gtk'].Label.new(current or "Press a key combination…")
+        lbl.set_wrap(True)
+        lbl.set_justify(gtk['Gtk'].Justification.CENTER)
+        box.append(lbl)
+
+        btn_row = gtk['Gtk'].Box.new(gtk['Gtk'].Orientation.HORIZONTAL, 6)
+        btn_row.set_halign(gtk['Gtk'].Align.CENTER)
+        clear_btn = gtk['Gtk'].Button.new_with_label("Clear")
+        cancel_btn = gtk['Gtk'].Button.new_with_label("Cancel")
+        ok_btn = gtk['Gtk'].Button.new_with_label("Set")
+        ok_btn.add_css_class("suggested-action")
+        btn_row.append(clear_btn)
+        btn_row.append(cancel_btn)
+        btn_row.append(ok_btn)
+        box.append(btn_row)
+
+        tv = gtk['Adw'].ToolbarView.new()
+        tv.add_top_bar(hb)
+        tv.set_content(box)
+        win.set_child(tv)
+
+        state = {"accel": current, "done": False}
+
+        def _finish(accel):
+            if state["done"]:
+                return
+            state["done"] = True
+            win.close()
+            on_done(accel)
+
+        def _on_key(c, keyval, keycode, mods):
+            if keyval == gtk['Gdk'].KEY_Escape:
+                win.close()
+                return True
+            if keyval in (
+                gtk['Gdk'].KEY_Shift_L, gtk['Gdk'].KEY_Shift_R,
+                gtk['Gdk'].KEY_Control_L, gtk['Gdk'].KEY_Control_R,
+                gtk['Gdk'].KEY_Alt_L, gtk['Gdk'].KEY_Alt_R,
+                gtk['Gdk'].KEY_Super_L, gtk['Gdk'].KEY_Super_R,
+                gtk['Gdk'].KEY_Meta_L, gtk['Gdk'].KEY_Meta_R,
+            ):
+                return True
+            parts = []
+            if mods & gtk['Gdk'].ModifierType.CONTROL_MASK:
+                parts.append("<Control>")
+            if mods & gtk['Gdk'].ModifierType.ALT_MASK:
+                parts.append("<Alt>")
+            if mods & gtk['Gdk'].ModifierType.SHIFT_MASK:
+                parts.append("<Shift>")
+            if mods & gtk['Gdk'].ModifierType.SUPER_MASK:
+                parts.append("<Super>")
+            name = gtk['Gdk'].keyval_name(keyval)
+            if not name:
+                return True
+            if not parts and not name.startswith("F"):
+                lbl.set_text("Hold Ctrl, Alt, or Super with a key")
+                return True
+            state["accel"] = "".join(parts) + name
+            lbl.set_text(_kb_pretty(state["accel"]))
+            return True
+
+        # F10 is reserved by GTK for menubar / primary-menu activation —
+        # disable that on this window or F10 never reaches our handler.
+        try:
+            win.set_handle_menubar_accel(False)
+        except Exception:
+            pass
+
+        kc = gtk['Gtk'].EventControllerKey.new()
+        # CAPTURE phase: we see the key before the window's own
+        # accelerators (including GTK's F10 menu-bar handler).
+        kc.set_propagation_phase(gtk['Gtk'].PropagationPhase.CAPTURE)
+        kc.connect('key-pressed', _on_key)
+        win.add_controller(kc)
+
+        ok_btn.connect('clicked', lambda *a: _finish(state["accel"]))
+        clear_btn.connect('clicked', lambda *a: _finish(""))
+        cancel_btn.connect('clicked', lambda *a: win.close())
+
+        def _on_close(*a):
+            if not state["done"]:
+                state["done"] = True
+                on_done(None)
+            return False
+        win.connect('close-request', _on_close)
+
+        win.present()
+
     # --- Timing ------------------------------------------------------
     def _build_timing_page(self) -> None:
         gtk = GTK
@@ -1234,6 +1489,8 @@ class FadeMonitorsWindow(GTK['Adw'].ApplicationWindow):
         page.set_title("Advanced")
         page.set_icon_name("preferences-other-symbolic")
         self._add_page(page)
+
+        self._build_shortcuts_group(gtk, page)
 
         # Transitions
         trans = gtk['Adw'].PreferencesGroup.new()
